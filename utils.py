@@ -17,6 +17,10 @@ r2t_lo / r2t_hi         PRT resistance → temperature (NAU PRTs 31985/31986).
 r2t_swri                PRT resistance → temperature (SwRI PRTs).
 r2t_nau                 PRT resistance → temperature (NAU standard, returns K).
 CHANNEL_LABELS          Keithley 2701 channel map (fixed wiring, not config).
+AIR_ROLES / AIR_ROLE_LABELS
+                        Phidget air-sensor locations (column-name contract).
+saturation_vapour_pressure_hpa / dewpoint_c / absolute_humidity_gm3
+                        Psychrometric conversions (Magnus/Sonntag).
 readEmissionTXTnotes    Parse legacy TXT emission measurement notes.
 readEmissionCSVnotes    Load CSV/XLS emission measurement notes.
 readOMNIC               Read a two-column OMNIC CSV spectrum file.
@@ -396,6 +400,143 @@ CHANNEL_LABELS: dict[int, str] = {
     106: 'Chamber door',
     107: 'Detector',
 }
+
+
+# =============================================================================
+# =========================== Phidget air-sensor roles ========================
+# =============================================================================
+# Locations of the HUM1001 air (gas) humidity/temperature sensors.  A data
+# contract in the same sense as CHANNEL_LABELS: each role names the
+# ``rh_<role>`` and ``airT_<role>`` columns written to measurement-info and the
+# live log, so the analysis side needs the list without importing
+# ``automation``.  The instrument config only *binds* these roles to hub ports
+# and physical units; a role not listed here fails config validation.
+#
+# Column standard ``<quantity>_<role>``: ``rh`` (%RH, air), ``airT`` (deg C,
+# gas temperature).  ``airT`` is deliberately distinct from the Keithley
+# contact probes (``surfT`` in the future column standard): ``airT_chamber`` is
+# the gas inside the environmental can, ``channel_105`` its interior wall.
+# Derived quantities (dewpoint, absolute humidity) are computed on read with
+# the functions below and never stored.
+#
+# Order = column order in files.  "chamber" is the environmental can, matching
+# the Keithley usage; the larger purged volume is "enclosure".
+AIR_ROLES: tuple[str, ...] = (
+    'room',
+    'enclosure',
+    'chamber',
+    'mirror',
+    'spectrometer',
+    'sample_compartment',
+)
+
+AIR_ROLE_LABELS: dict[str, str] = {
+    'room':               'Room',
+    'enclosure':          'Enclosure',
+    'chamber':            'Chamber (can)',
+    'mirror':             'Mirror assembly',
+    'spectrometer':       'Spectrometer',
+    'sample_compartment': 'Sample compartment',
+}
+
+
+# =============================================================================
+# ========================= psychrometric conversions =========================
+# =============================================================================
+# Ref: debug/phidget_baseline.py (scalar versions, hand-verified 2026-09-15),
+# vectorised here.  Magnus/Sonntag coefficients over liquid water, WMO form;
+# valid roughly -45 to +60 C, covering every location in this system.
+_MAGNUS_A = 6.112      # hPa
+_MAGNUS_B = 17.62      # dimensionless
+_MAGNUS_C = 243.12     # deg C
+# Water-vapour gas constant, J/(kg K); the 1e5 in absolute_humidity_gm3 folds
+# hPa -> Pa and kg -> g.
+_RV = 461.5
+
+
+def saturation_vapour_pressure_hpa(temp_c: 'float | np.ndarray') -> 'float | np.ndarray':
+    """
+    Saturation vapour pressure over liquid water (Magnus/Sonntag).
+
+    Parameters
+    ----------
+    temp_c : float or np.ndarray
+        Air temperature, deg C.
+
+    Returns
+    -------
+    float or np.ndarray
+        Saturation vapour pressure, hPa, same shape as *temp_c*.  NaN where
+        *temp_c* is NaN.
+    """
+    t = np.asarray(temp_c, dtype=float)
+    out = _MAGNUS_A * np.exp(_MAGNUS_B * t / (_MAGNUS_C + t))
+    return out if out.ndim else float(out)
+
+
+def dewpoint_c(rh_pct: 'float | np.ndarray',
+               temp_c: 'float | np.ndarray') -> 'float | np.ndarray':
+    """
+    Dewpoint temperature from relative humidity and air temperature.
+
+    Parameters
+    ----------
+    rh_pct : float or np.ndarray
+        Relative humidity, percent.
+    temp_c : float or np.ndarray
+        Air temperature, deg C.  Broadcast against *rh_pct*.
+
+    Returns
+    -------
+    float or np.ndarray
+        Dewpoint, deg C.  NaN where *rh_pct* is zero or negative, or where
+        either input is NaN.
+
+    Notes
+    -----
+    The Magnus inversion takes ``ln(RH/100)``, which diverges at RH = 0.  A
+    HUM1001 in a purged volume routinely reports exactly 0.000 %RH (the
+    driver clamps at ``MinHumidity`` = 0, and every unit clips once dry), so
+    this is the expected case, not an exceptional one, and yields NaN.
+    """
+    rh = np.asarray(rh_pct, dtype=float)
+    t  = np.asarray(temp_c, dtype=float)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        gamma = np.log(rh / 100.0) + _MAGNUS_B * t / (_MAGNUS_C + t)
+        out = np.where(rh > 0.0, _MAGNUS_C * gamma / (_MAGNUS_B - gamma), np.nan)
+    return out if out.ndim else float(out)
+
+
+def absolute_humidity_gm3(rh_pct: 'float | np.ndarray',
+                          temp_c: 'float | np.ndarray') -> 'float | np.ndarray':
+    """
+    Absolute humidity (water-vapour mass per unit volume).
+
+    Parameters
+    ----------
+    rh_pct : float or np.ndarray
+        Relative humidity, percent.
+    temp_c : float or np.ndarray
+        Air temperature, deg C.  Broadcast against *rh_pct*.
+
+    Returns
+    -------
+    float or np.ndarray
+        Absolute humidity, g/m^3.  Zero where *rh_pct* is zero; NaN where
+        either input is NaN.
+
+    Notes
+    -----
+    Well behaved at RH = 0, unlike :func:`dewpoint_c`, but near-linear in RH
+    at fixed temperature, so it adds no sensitivity at the dry end.  Its use
+    is comparing locations at *different* temperatures, and analysing door
+    events, where a temperature transient shifts RH at constant water content.
+    """
+    rh = np.asarray(rh_pct, dtype=float)
+    t  = np.asarray(temp_c, dtype=float)
+    e_hpa = (rh / 100.0) * saturation_vapour_pressure_hpa(t)
+    out = np.asarray(1e5 * e_hpa / (_RV * (t + 273.15)))
+    return out if out.ndim else float(out)
 
 
 # =============================================================================

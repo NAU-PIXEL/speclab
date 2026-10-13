@@ -41,6 +41,10 @@ GUI and because ``utils`` already owns the instrument-specific PRT conversions
 DDE protocol identifiers (OMNIC server and topic names) are protocol constants
 and likewise stay in the source.
 
+The Phidget air-sensor *roles* (``utils.AIR_ROLES``) are a column-name contract
+for the same reason.  The optional ``phidgets`` section only binds roles to
+hub ports and physical units.
+
 Usage
 -----
 >>> from speclab.automation.settings import load_instrument_config
@@ -54,6 +58,8 @@ import shutil
 from pathlib import Path
 
 import yaml
+
+from ..utils import AIR_ROLES
 
 # The YAML lives at the PACKAGE root, one level above this module -- this
 # file moved into automation/ in the v0.11.x refactor while the config
@@ -121,6 +127,9 @@ _NON_NEGATIVE: tuple[tuple[str, str], ...] = (
 )
 
 _REQUIRED_MODES: tuple[str, ...] = ('Emission', 'Transmission', 'Reflectance')
+
+# VINT hubs (HUB0000/0001/0002/5000) all have six ports, numbered 0-5.
+_VINT_PORTS: range = range(6)
 
 
 class InstrumentConfigError(Exception):
@@ -359,6 +368,136 @@ def _validate(cfg: dict, path: Path) -> None:
         )
 
     _validate_experiments(cfg, path)
+    _validate_phidgets(cfg, path)
+
+
+def _validate_phidgets(cfg: dict, path: Path) -> None:
+    """
+    Check the optional ``phidgets`` section (HUM1001 air sensors).
+
+    The section is optional: absent means humidity features are off and the
+    GUI behaves as before.  If present it must be complete and valid even when
+    ``enabled`` is false, so a typo is caught at startup rather than the day
+    someone switches the sensors on.
+
+    Parameters
+    ----------
+    cfg : dict
+        Freshly parsed configuration.
+    path : Path
+        Source file, named in error messages.
+
+    Raises
+    ------
+    InstrumentConfigError
+        On the first violation found, naming the dotted key path.
+    """
+    if 'phidgets' not in cfg:
+        return
+    sec = cfg['phidgets']
+    if not isinstance(sec, dict):
+        raise InstrumentConfigError(
+            f"{path}: 'phidgets' must be a mapping, got {type(sec).__name__}")
+
+    def _require(mapping: dict, key: str, dotted: str):
+        if key not in mapping:
+            raise InstrumentConfigError(f"{path}: missing required key '{dotted}'")
+        return mapping[key]
+
+    def _number(value, dotted: str, integer: bool = False) -> None:
+        # bool subclasses int, so `port: true` would otherwise pass.
+        ok = (int,) if integer else (int, float)
+        if isinstance(value, bool) or not isinstance(value, ok):
+            kind = 'an integer' if integer else 'a number'
+            raise InstrumentConfigError(
+                f"{path}: '{dotted}' must be {kind}, got {type(value).__name__}")
+
+    def _positive(value, dotted: str, integer: bool = False) -> None:
+        _number(value, dotted, integer)
+        if value <= 0:
+            raise InstrumentConfigError(
+                f"{path}: '{dotted}' must be greater than zero, got {value}")
+
+    def _mapping(value, dotted: str) -> dict:
+        if not isinstance(value, dict):
+            raise InstrumentConfigError(
+                f"{path}: '{dotted}' must be a mapping, got {type(value).__name__}")
+        return value
+
+    if not isinstance(_require(sec, 'enabled', 'phidgets.enabled'), bool):
+        raise InstrumentConfigError(f"{path}: 'phidgets.enabled' must be true or false")
+
+    server  = _mapping(_require(sec, 'server', 'phidgets.server'), 'phidgets.server')
+    address = _require(server, 'address', 'phidgets.server.address')
+    if not isinstance(address, str) or not address.strip():
+        raise InstrumentConfigError(
+            f"{path}: 'phidgets.server.address' must be a non-empty string")
+    port = _require(server, 'port', 'phidgets.server.port')
+    _number(port, 'phidgets.server.port', integer=True)
+    if not 1 <= port <= 65535:
+        raise InstrumentConfigError(
+            f"{path}: 'phidgets.server.port' must be 1-65535, got {port}")
+
+    # One fleet-wide value: the device setting is shared by every client of
+    # the network server and the last writer wins (tested 2026-10-13).
+    _positive(_require(sec, 'data_interval_ms', 'phidgets.data_interval_ms'),
+              'phidgets.data_interval_ms', integer=True)
+    _positive(_require(sec, 'stale_after_s', 'phidgets.stale_after_s'),
+              'phidgets.stale_after_s')
+
+    hubs = _mapping(_require(sec, 'hubs', 'phidgets.hubs'), 'phidgets.hubs')
+    if not hubs:
+        raise InstrumentConfigError(f"{path}: 'phidgets.hubs' must name at least one hub")
+    for name, hub in hubs.items():
+        hub = _mapping(hub, f'phidgets.hubs.{name}')
+        _positive(_require(hub, 'serial', f'phidgets.hubs.{name}.serial'),
+                  f'phidgets.hubs.{name}.serial', integer=True)
+
+    sensors = _mapping(_require(sec, 'sensors', 'phidgets.sensors'), 'phidgets.sensors')
+    if not sensors:
+        raise InstrumentConfigError(
+            f"{path}: 'phidgets.sensors' must bind at least one role")
+    seen_ports: dict[tuple[str, int], str] = {}
+    seen_units: dict[str, str] = {}
+    for role, spec in sensors.items():
+        dotted = f'phidgets.sensors.{role}'
+        # Roles are a code-side contract (utils.AIR_ROLES): a misspelt role
+        # would otherwise create a column nobody reads.
+        if role not in AIR_ROLES:
+            raise InstrumentConfigError(
+                f"{path}: unknown role '{role}' in 'phidgets.sensors'; "
+                f"expected one of {', '.join(AIR_ROLES)}")
+        spec = _mapping(spec, dotted)
+        hub = _require(spec, 'hub', f'{dotted}.hub')
+        if hub not in hubs:
+            raise InstrumentConfigError(
+                f"{path}: '{dotted}.hub' names unknown hub '{hub}'; "
+                f"defined hubs: {', '.join(map(str, hubs))}")
+        hub_port = _require(spec, 'port', f'{dotted}.port')
+        _number(hub_port, f'{dotted}.port', integer=True)
+        if hub_port not in _VINT_PORTS:
+            raise InstrumentConfigError(
+                f"{path}: '{dotted}.port' must be 0-5, got {hub_port}")
+        if (hub, hub_port) in seen_ports:
+            raise InstrumentConfigError(
+                f"{path}: '{dotted}' and 'phidgets.sensors.{seen_ports[(hub, hub_port)]}' "
+                f"both use hub '{hub}' port {hub_port}")
+        seen_ports[(hub, hub_port)] = role
+        unit = _require(spec, 'unit', f'{dotted}.unit')
+        if not isinstance(unit, str) or not unit.strip():
+            raise InstrumentConfigError(f"{path}: '{dotted}.unit' must be a non-empty string")
+        if unit in seen_units:
+            raise InstrumentConfigError(
+                f"{path}: unit '{unit}' is bound to both '{seen_units[unit]}' and '{role}'")
+        seen_units[unit] = role
+
+    longterm  = _mapping(_require(sec, 'longterm', 'phidgets.longterm'), 'phidgets.longterm')
+    directory = _require(longterm, 'directory', 'phidgets.longterm.directory')
+    if not isinstance(directory, str) or not directory.strip():
+        raise InstrumentConfigError(
+            f"{path}: 'phidgets.longterm.directory' must be a non-empty string")
+    _positive(_require(longterm, 'summary_interval_s', 'phidgets.longterm.summary_interval_s'),
+              'phidgets.longterm.summary_interval_s')
 
 
 def _validate_experiments(cfg: dict, path: Path) -> None:
@@ -424,6 +563,10 @@ def _coerce_paths(cfg: dict) -> None:
     """
     for section, key in _PATH_KEYS:
         cfg[section][key] = Path(cfg[section][key])
+    # Optional section, so not in _PATH_KEYS.
+    if 'phidgets' in cfg:
+        longterm = cfg['phidgets']['longterm']
+        longterm['directory'] = Path(longterm['directory'])
 
 
 def _warn_missing_paths(cfg: dict) -> None:
