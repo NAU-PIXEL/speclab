@@ -130,3 +130,13 @@ phidgets:
     # One row per interval with mean/min/max per role (max keeps ~1-min door
     # events visible).  60 s ~ 140 MB/year.
     summary_interval_s: 60
+  # Optional.  "Wait for dry" before a collection (toolbar checkbox): every
+  # gating role must read 0.00 %RH continuously for hold_s.  Absent keys take
+  # these defaults; roles must be bound under `sensors`.  Reflectance omits
+  # sample_compartment: UpIR / DiffusIR keep the lid ajar and purge
+  # themselves, so HUM-04 is off their beam path.
+  purge_gate:
+    hold_s: 15
+    transmission_roles: [sample_compartment, spectrometer]
+    reflectance_roles: [spectrometer]
+    emission_roles: [chamber, mirror, spectrometer, sample_compartment]

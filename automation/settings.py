@@ -131,6 +131,60 @@ _REQUIRED_MODES: tuple[str, ...] = ('Emission', 'Transmission', 'Reflectance')
 # VINT hubs (HUB0000/0001/0002/5000) all have six ports, numbered 0-5.
 _VINT_PORTS: range = range(6)
 
+# Wait-for-dry defaults (``phidgets.purge_gate``).  The gating roles are the
+# purged volumes on each mode's beam path.  Emission: setup (chamber) ->
+# mirror assembly -> interferometer (spectrometer) -> sample compartment ->
+# detector.  Transmission: interferometer -> sample compartment -> detector.
+# Reflectance: the UpIR / DiffusIR accessories keep the sample compartment
+# lid ajar and have their own (unmonitored) purge, so HUM-04 is off the beam
+# path; only the spectrometer gates (operator, 2026-12-14).  hold_s: a role
+# counts as dry once it has read 0.00 %RH continuously for this long (15 s
+# chosen 2026-12-14: no residual water lines in a transmission sample started
+# at 0.33 %RH).
+PURGE_GATE_DEFAULTS: dict = {
+    'hold_s': 15,
+    'transmission_roles': ['sample_compartment', 'spectrometer'],
+    'reflectance_roles': ['spectrometer'],
+    'emission_roles': ['chamber', 'mirror', 'spectrometer', 'sample_compartment'],
+}
+# Keys of the per-mode role lists, by GUI mode name.
+PURGE_GATE_ROLE_KEYS: dict[str, str] = {
+    'Emission': 'emission_roles',
+    'Transmission': 'transmission_roles',
+    'Reflectance': 'reflectance_roles',
+}
+
+
+def purge_gate_config(phidgets: dict | None) -> dict | None:
+    """
+    Resolve the wait-for-dry settings from a validated ``phidgets`` section.
+
+    Parameters
+    ----------
+    phidgets : dict or None
+        The ``phidgets`` configuration section, already validated.
+
+    Returns
+    -------
+    dict or None
+        ``hold_s`` and the ``*_roles`` list of each mode
+        (``PURGE_GATE_ROLE_KEYS``) with defaults filled in, or ``None`` if the section is absent or disabled.  Default
+        role lists are reduced to the roles bound in ``phidgets.sensors``;
+        explicit lists were checked against it by validation.  A list may end
+        up empty, meaning that mode has no humidity gate.
+    """
+    if not phidgets or not phidgets.get('enabled'):
+        return None
+    gate = phidgets.get('purge_gate') or {}
+    bound = phidgets['sensors']
+    out = {'hold_s': float(gate.get('hold_s', PURGE_GATE_DEFAULTS['hold_s']))}
+    for key in PURGE_GATE_ROLE_KEYS.values():
+        if key in gate:
+            out[key] = list(gate[key])
+        else:
+            out[key] = [r for r in PURGE_GATE_DEFAULTS[key] if r in bound]
+    return out
+
 
 class InstrumentConfigError(Exception):
     """Raised when the instrument configuration file is missing or malformed."""
@@ -498,6 +552,37 @@ def _validate_phidgets(cfg: dict, path: Path) -> None:
             f"{path}: 'phidgets.longterm.directory' must be a non-empty string")
     _positive(_require(longterm, 'summary_interval_s', 'phidgets.longterm.summary_interval_s'),
               'phidgets.longterm.summary_interval_s')
+
+    # Optional: absent means the code defaults (PURGE_GATE_DEFAULTS).
+    if 'purge_gate' in sec:
+        gate = _mapping(sec['purge_gate'], 'phidgets.purge_gate')
+        unknown = set(gate) - set(PURGE_GATE_DEFAULTS)
+        if unknown:
+            raise InstrumentConfigError(
+                f"{path}: unknown key(s) {', '.join(sorted(map(str, unknown)))} in "
+                f"'phidgets.purge_gate'; expected {', '.join(PURGE_GATE_DEFAULTS)}")
+        if 'hold_s' in gate:
+            _number(gate['hold_s'], 'phidgets.purge_gate.hold_s')
+            if gate['hold_s'] < 0:
+                raise InstrumentConfigError(
+                    f"{path}: 'phidgets.purge_gate.hold_s' must not be negative, "
+                    f"got {gate['hold_s']}")
+        for key in PURGE_GATE_ROLE_KEYS.values():
+            if key not in gate:
+                continue
+            dotted = f'phidgets.purge_gate.{key}'
+            roles = gate[key]
+            if not isinstance(roles, list) or not roles:
+                raise InstrumentConfigError(
+                    f"{path}: '{dotted}' must be a non-empty list of roles")
+            for role in roles:
+                # Gating on an unbound role would wait for a sensor that never reads.
+                if role not in sensors:
+                    raise InstrumentConfigError(
+                        f"{path}: '{dotted}' names '{role}', which is not bound in "
+                        f"'phidgets.sensors' ({', '.join(sensors)})")
+            if len(set(roles)) != len(roles):
+                raise InstrumentConfigError(f"{path}: '{dotted}' lists a role twice")
 
 
 def _validate_experiments(cfg: dict, path: Path) -> None:
