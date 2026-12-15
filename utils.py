@@ -655,16 +655,18 @@ def r2t_nau(ch1: float, ch2: float) -> float:
     """
     Convert PRT resistance to temperature for NAU standard blackbodies.
 
-    Uses the Callendar-Van Dusen equation with standard Pt100 coefficients
+    The NAU blackbodies carry two Pt1000 PRTs (R0 = 1000 Ω, Keithley channels
+    101 and 102) at two positions; their temperatures are averaged.  Uses the
+    Callendar-Van Dusen equation with the standard platinum coefficients
     (ITS-90 / IEC 60751).  Returns temperature in **Kelvin** (unlike
     ``r2t_lo`` / ``r2t_hi`` / ``r2t_swri`` which return °C).
 
     Parameters
     ----------
     ch1 : float
-        Resistance reading from PRT channel 1 (Ω).
+        Resistance of the first Pt1000 PRT, channel 101 (Ω).
     ch2 : float
-        Resistance reading from PRT channel 2 (Ω).
+        Resistance of the second Pt1000 PRT, channel 102 (Ω).
 
     Returns
     -------

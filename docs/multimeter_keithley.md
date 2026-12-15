@@ -20,16 +20,19 @@ channels, **in Emission mode only**:
 
 | Channel | Label (`utils.CHANNEL_LABELS`) | Measures | Unit | Used for |
 |---|---|---|---|---|
-| 101 | BB resistance low | PRT resistance, 4-wire | Ω | Blackbody temperature, with 102 |
-| 102 | BB resistance high | PRT resistance, 4-wire | Ω | Blackbody temperature, with 101 |
-| 103 | Mirror | temperature | °C | Housekeeping |
-| 104 | Chamber exterior | temperature | °C | Housekeeping |
-| 105 | Chamber interior | temperature | °C | **Downwelling radiance** in `emcal` |
-| 106 | Chamber door | temperature | °C | Housekeeping |
-| 107 | Detector | temperature | °C | Housekeeping |
+| 101 | BB resistance low | Pt1000 PRT, 4-wire resistance | Ω | Blackbody temperature, with 102 |
+| 102 | BB resistance high | Pt1000 PRT, 4-wire resistance | Ω | Blackbody temperature, with 101 |
+| 103 | Mirror | type K thermocouple | °C | Housekeeping |
+| 104 | Chamber exterior | type K thermocouple | °C | Housekeeping |
+| 105 | Chamber interior | type K thermocouple | °C | **Downwelling radiance** in `emcal` |
+| 106 | Chamber door | type K thermocouple | °C | Housekeeping |
+| 107 | Detector | type K thermocouple | °C | Housekeeping |
 
-The blackbody temperature is computed from the 101 / 102 pair by
-`utils.r2t_nau` (Callendar-Van Dusen, two PRTs averaged, result in kelvin).
+Channels 101 and 102 are two Pt1000 platinum resistance thermometers
+(PRTs: R₀ = 1000 Ω at 0 °C, about 1080 Ω at room temperature) at two
+positions on the **same** blackbody; "low" and "high" name the positions.
+`utils.r2t_nau` converts each resistance to temperature (Callendar-Van Dusen,
+IEC 60751 coefficients) and averages the two; the result is in kelvin.
 The calibration (`functions.emcal`) depends on two readings: the
 blackbody temperature from the 101/102 pair (BB collections), and channel 105
 (every sample).  The others are recorded for diagnosis.
@@ -143,11 +146,13 @@ is_bb, one column per channel), idle polls included.
    table of section 1**.  This wiring is the data contract (rule 1).
 2. On the instrument's front panel, give it a fixed IP address on the lab
    network (or have IT reserve one) and note it.
-3. Temperature channels: speclab only selects the `Temperature` function; the
-   **transducer type** (thermocouple type, RTD, ...) and any reference
-   junction setting are whatever is configured **on the instrument**.  Set
-   them on the front panel to match the probes and keep a note of them; they
-   are not stored anywhere in speclab.
+3. Temperature channels 103-107: speclab only selects the `Temperature`
+   function; the **sensor type** and the **reference (cold) junction**
+   setting are stored in the instrument, not in speclab.  Set them on the
+   front panel to match the probes: **thermocouple, type K** (checked
+   Dec 2026).  The reference-junction setting has not been recorded yet;
+   note it here when it is next checked.  A replacement or new instrument
+   comes up with its own defaults, so this step must be redone.
 4. Leave the reading format at the instrument's default.  The parser assumes
    the default unit suffix (section 2); a changed `FORMat:ELEMents` setting
    would break it.
@@ -210,8 +215,8 @@ off).
 | Warning when starting an Emission collection | Multimeter not connected | Connect first; collecting anyway gives a spectrum with no temperatures in measurement-info |
 | Front panel locked (REMOTE) after the GUI closed | GUI crashed before `:SYSTem:LOCal` | Press LOCAL on the instrument |
 | Values parse wrongly / off by a factor | Reading format changed on the instrument | Restore the default format (section 5.1) |
-| A temperature channel reads absurdly | Wrong transducer type on that channel, or an open probe | Check the channel setup on the front panel |
-| Blackbody temperature implausible | 101 / 102 wiring or PRT | Read the two resistances on the panel; both should agree closely |
+| A temperature channel reads absurdly | Channel not set to type K thermocouple (e.g. after a reset or a replaced instrument), or an open probe | Check the channel setup on the front panel |
+| Blackbody temperature implausible | 101 / 102 wiring or PRT | Read the two resistances on the panel: about 1080 Ω at room temperature, close to each other; ~108 Ω would mean a Pt100 was fitted, which `r2t_nau` does not handle |
 
 ---
 
