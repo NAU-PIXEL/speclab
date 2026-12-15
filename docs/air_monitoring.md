@@ -5,6 +5,10 @@ parts are, how to set it up on a new machine, how to check it, how to turn it
 off, and what to do when something goes wrong.  Written for someone who has
 never seen the system.
 
+Companion guides: [`spectrometer_omnic.md`](spectrometer_omnic.md) (the FTIR,
+through OMNIC) and [`multimeter_keithley.md`](multimeter_keithley.md)
+(temperatures and blackbody).
+
 Everything here is **optional**.  Without a `phidgets` section in
 `instrument_config.yaml` AutomateFTIR behaves exactly as it did before air
 monitoring existed, and its output files are byte-identical.

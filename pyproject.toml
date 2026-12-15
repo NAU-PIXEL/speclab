@@ -19,7 +19,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-windows = ["pyvisa", "pywin32"]
+windows = ["pyvisa", "pyvisa-py", "pywin32"]
 phidgets = ["phidget22"]
 test = ["pytest"]
 

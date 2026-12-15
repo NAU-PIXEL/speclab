@@ -76,7 +76,7 @@ For the `AutomateFTIR` GUI on Windows, install additional hardware drivers
 after activating the environment:
 
 ```bash
-pip install pyvisa pywin32
+pip install -e ".[windows]"      # pyvisa, pyvisa-py, pywin32
 ```
 
 ### AutomateFTIR first run
@@ -102,6 +102,17 @@ because the comments explaining each value sit next to it. The multimeter poll
 interval in particular is a relay-wear budget, not a refresh-rate preference —
 read the note above it before shortening it. Changing timing values takes effect
 on the next launch.
+
+### Instrument guides
+
+How AutomateFTIR talks to each piece of hardware, with setup on a new
+machine and troubleshooting:
+
+| Guide | Covers |
+|---|---|
+| [`docs/spectrometer_omnic.md`](docs/spectrometer_omnic.md) | The Nicolet FTIR, remote-controlled through OMNIC by DDE; one collection step by step; `.exp` files |
+| [`docs/multimeter_keithley.md`](docs/multimeter_keithley.md) | The Keithley 2701: blackbody PRTs and temperature probes (Emission), channel map, relay-wear budget |
+| [`docs/air_monitoring.md`](docs/air_monitoring.md) | Optional Phidget humidity sensors, network server, long-term logger |
 
 ### Air humidity monitoring (optional)
 
