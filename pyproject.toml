@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "speclab"
-version = "0.13.2"
+version = "0.14.0"
 description = "Spectroscopy processing library for emissivity calibration and analysis"
 requires-python = ">=3.10"
 dependencies = [
@@ -19,7 +19,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-windows = ["pyvisa", "pywin32"]
+windows = ["pyvisa", "pyvisa-py", "pywin32"]
+phidgets = ["phidget22"]
 test = ["pytest"]
 
 [tool.pytest.ini_options]

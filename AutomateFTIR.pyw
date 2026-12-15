@@ -84,16 +84,23 @@ if __package__ is None:
 
 from .plot import _add_top_axis
 from .utils import (readOMNIC, normalize, r2t_nau, c2k, _set_window_size,
-                    CHANNEL_LABELS as _CHANNEL_LABELS)
+                    CHANNEL_LABELS as _CHANNEL_LABELS,
+                    AIR_ROLES as _AIR_ROLES, AIR_ROLE_LABELS as _AIR_ROLE_LABELS)
 from .functions import emcal, tracal, refcal, MissingTempsError
 from .automation.settings import (load_instrument_config,
                                   update_instrument_config,
+                                  purge_gate_config,
+                                  PURGE_GATE_ROLE_KEYS,
                                   InstrumentConfigError)
 from .automation.multimeter import (MultimeterController,
                                     CHANNEL_MODES as _CHANNEL_MODES,
                                     CHANNEL_UNITS as _CHANNEL_UNITS)
 from .automation.spectrometer import (SpectrometerController,
                                       OMNIC_SERVER_NAME, OMNIC_TOPIC_NAME)
+# Never fails at import: missing Phidget22 / phidget22.dll is reported by
+# PhidgetController.connect() instead, so the GUI runs without the sensors.
+from .automation.phidgets import PhidgetController, controller_from_config
+from .automation import air_records as _air_rec
 from . import __version__
 
 # ---------------------------------------------------------------------------
@@ -233,6 +240,37 @@ _PANEL_ORDER: list[int] = sorted(_CHANNEL_MODES)
 _PANEL_SEPARATOR_AFTER: int = max(
     ch for ch, mode in _CHANNEL_MODES.items() if mode == 'FRES'
 )
+
+# ---------------------------------------------------------------------------
+# Air-sensor (Phidget) panel
+#
+# The panel exists only when instrument_config.yaml has a `phidgets` section;
+# without it the GUI is unchanged.  Readings are the driver's cached values,
+# so a 1 s refresh costs nothing and involves no worker thread.
+# ---------------------------------------------------------------------------
+_AIR_REFRESH_MS = 1000
+# The long-term log freshness check stats the log directory; no need to do it
+# every second.
+_AIR_LOG_CHECK_EVERY = 5          # refresh ticks
+# The long-term log is "stale" once its newest file is older than this many
+# summary intervals (one interval is the normal worst case between writes).
+_AIR_LOG_STALE_INTERVALS = 2.5
+# Shown above the readings until calibration exists (decision of 2026-09-16).
+_AIR_CAUTION = 'CAUTION: raw, uncorrected readings'
+# Air-only rows in the per-session live log (option B, decided 2026-10-13).
+_LIVE_LOG_AIR_IDLE_S       = 60
+_LIVE_LOG_AIR_COLLECTION_S = 10
+# Wait-for-dry: a reading counts as 0.00 if it displays as 0.00 (HUM1001
+# clips at 0, so dry air reads exactly 0.000).  Roles shown in the wait
+# dialog for information only (not gating), per mode: Emission -- the
+# enclosure corner sensor lifts with door openings while the beam path stays
+# dry; Reflectance -- the accessories keep the sample compartment lid ajar,
+# so HUM-04 is off the accessory-purged beam path (both 2026-12-14).
+_DRY_RH_PCT      = 0.005
+_GATE_INFO_ROLES: dict[str, tuple[str, ...]] = {
+    'Emission':    ('enclosure',),
+    'Reflectance': ('sample_compartment',),
+}
 
 
 # ---------------------------------------------------------------------------
@@ -929,29 +967,54 @@ class _BBCollectDialog(tk.Toplevel):
 
 # ---------------------------------------------------------------------------
 
-class _PurgeCountdownDialog(tk.Toplevel):
-    """Dismissible countdown shown before every T/R collection.
+class _PurgeWaitDialog(tk.Toplevel):
+    """Dismissible wait shown before a collection: purge timer and/or dry air.
 
-    Gives the sample compartment time to re-purge after being opened to insert
-    a sample or accessory.  Auto-proceeds when the countdown reaches zero; the
-    user can click "Proceed Now" to skip the remaining delay at any time.
+    Two independent conditions, either of which may be absent:
+
+    * a minimum-wait countdown (the "Purge delay" setting), and
+    * a humidity gate: every gating sensor has read 0.00 %RH continuously for
+      the hold time ("Wait for dry").
+
+    Auto-proceeds when every condition that is present is met.  If the gate's
+    sensors become unavailable (library, server or a stale sensor) the gate is
+    dropped and only the timer applies -- the behaviour without Phidgets.
+    "Proceed Now" (or closing the window) proceeds at any time.
 
     Parameters
     ----------
     parent : tk.Misc
         The main application window (used for centering and ``transient``).
+    message : str
+        Explanation shown at the top.
     delay_s : int
-        Initial countdown value in seconds (``PURGE_DELAY_S``).
+        Minimum wait in seconds; 0 for no timer.
+    gate_status : callable or None
+        Returns the current gate state, as
+        :meth:`AutomateFTIR._dry_gate_status`; ``None`` for no humidity gate.
+        Called once a second.
+    info_roles : sequence of str
+        Roles shown under the gating sensors for information only.
+    hold_s : float
+        Hold time, for the per-sensor progress text.
     on_proceed : callable
-        Called on the main thread exactly once — at countdown expiry or when
-        the user dismisses the dialog.
+        Called on the main thread exactly once with the outcome: ``'ready'``
+        (all conditions met), ``'manual'`` (Proceed Now or window closed).
     """
+
+    _GREEN = '#2e7d32'
+    _AMBER = '#b36b00'
+    _GREY  = '#777777'
 
     def __init__(
         self,
         parent: tk.Misc,
+        message: str,
         delay_s: int,
-        on_proceed: 'Callable[[], None]',
+        gate_status: 'Callable[[], dict] | None',
+        info_roles: 'tuple[str, ...] | list[str]',
+        hold_s: float,
+        on_proceed: 'Callable[[str], None]',
     ) -> None:
         super().__init__(parent)
         self.title('Purge Equilibration')
@@ -959,37 +1022,56 @@ class _PurgeCountdownDialog(tk.Toplevel):
         self.transient(parent)
         self.grab_set()
 
-        self._remaining  = delay_s
-        self._on_proceed = on_proceed
-        self._done       = False        # guard: fire callback exactly once
+        self._remaining   = max(0, int(delay_s))
+        self._has_timer   = self._remaining > 0
+        self._gate_status = gate_status
+        self._hold_s      = hold_s
+        self._on_proceed  = on_proceed
+        self._done        = False        # guard: fire callback exactly once
 
         # ── Layout ────────────────────────────────────────────────────────────
         outer = ttk.Frame(self, padding=20)
         outer.pack(fill=tk.BOTH, expand=True)
 
-        ttk.Label(
-            outer,
-            text=(
-                'Sample compartment opened.\n'
-                'Waiting for purge to equilibrate\n'
-                'before starting the collection.'
-            ),
-            justify=tk.CENTER,
-            anchor=tk.CENTER,
-        ).pack(pady=(0, 12))
+        ttk.Label(outer, text=message, justify=tk.CENTER, anchor=tk.CENTER
+                  ).pack(pady=(0, 12))
 
-        self._timer_var = tk.StringVar(value=self._fmt(delay_s))
-        ttk.Label(
-            outer,
-            textvariable=self._timer_var,
-            font=('TkDefaultFont', 28, 'bold'),
-            anchor=tk.CENTER,
-        ).pack(pady=(0, 14))
+        self._timer_var = tk.StringVar(value=self._fmt(self._remaining))
+        if self._has_timer:
+            ttk.Label(outer, textvariable=self._timer_var,
+                      font=('TkDefaultFont', 28, 'bold'), anchor=tk.CENTER,
+                      ).pack(pady=(0, 10))
 
-        ttk.Button(outer, text='Proceed Now', command=self._proceed).pack()
+        # Humidity rows: role | RH | state.  Values filled by _tick.
+        self._rows: dict[str, tuple[tk.StringVar, tk.StringVar, ttk.Label]] = {}
+        if gate_status is not None:
+            status = gate_status()
+            grid = ttk.Frame(outer)
+            grid.pack(pady=(0, 10))
+            ttk.Label(grid, text='%RH', foreground=self._GREY).grid(
+                row=0, column=1, sticky=tk.E, padx=(8, 0))
+            for i, role in enumerate(list(status['roles']) + list(info_roles), start=1):
+                info = role not in status['roles']
+                ttk.Label(grid, text=_AIR_ROLE_LABELS.get(role, role) + ('  (info)' if info else ''),
+                          foreground=self._GREY if info else '').grid(
+                    row=i, column=0, sticky=tk.W)
+                rh_var, st_var = tk.StringVar(value='—'), tk.StringVar(value='')
+                ttk.Label(grid, textvariable=rh_var, width=7, anchor=tk.E,
+                          font=('TkDefaultFont', 16 if not info else 11, 'bold' if not info else '')
+                          ).grid(row=i, column=1, sticky=tk.E, padx=(8, 8))
+                st_lbl = ttk.Label(grid, textvariable=st_var, width=22, anchor=tk.W)
+                st_lbl.grid(row=i, column=2, sticky=tk.W)
+                self._rows[role] = (rh_var, st_var, st_lbl)
+
+        self._state_var = tk.StringVar(value='')
+        ttk.Label(outer, textvariable=self._state_var, anchor=tk.CENTER,
+                  foreground=self._GREY).pack(pady=(0, 10))
+
+        ttk.Button(outer, text='Proceed Now',
+                   command=lambda: self._proceed('manual')).pack()
 
         # Window-close (×) also proceeds rather than aborting the collection.
-        self.protocol('WM_DELETE_WINDOW', self._proceed)
+        self.protocol('WM_DELETE_WINDOW', lambda: self._proceed('manual'))
 
         # Centre over parent.
         self.update_idletasks()
@@ -1003,23 +1085,60 @@ class _PurgeCountdownDialog(tk.Toplevel):
     def _fmt(seconds: int) -> str:
         return f'{seconds // 60:01d}:{seconds % 60:02d}'
 
+    def _show_gate(self) -> tuple[bool, bool]:
+        """Refresh the humidity rows; return (gate usable, gate met)."""
+        if self._gate_status is None:
+            return False, True
+        st = self._gate_status()
+        for role, (rh_var, st_var, st_lbl) in self._rows.items():
+            rh = st['rh'].get(role, float('nan'))
+            rh_var.set('—' if np.isnan(rh) else f'{rh:.2f}')
+            if role not in st['roles']:
+                st_var.set('')
+                continue
+            dry_for = st['dry_for'].get(role)
+            if np.isnan(rh):
+                st_var.set('unavailable')
+                st_lbl.config(foreground=self._GREY)
+            elif dry_for is None:
+                st_var.set('not dry')
+                st_lbl.config(foreground=self._AMBER)
+            elif dry_for >= self._hold_s:
+                st_var.set('dry ✓')
+                st_lbl.config(foreground=self._GREEN)
+            else:
+                st_var.set(f'0.00 for {int(dry_for)} / {self._hold_s:g} s')
+                st_lbl.config(foreground=self._AMBER)
+        return st['available'], st['met']
+
     def _tick(self) -> None:
         if self._done:
             return
         self._timer_var.set(self._fmt(self._remaining))
-        if self._remaining <= 0:
-            self._proceed()
+        usable, met = self._show_gate()
+        timer_done = self._remaining <= 0
+        if self._gate_status is not None and not usable:
+            self._state_var.set('Humidity sensors unavailable — timer only')
+        elif not timer_done and self._gate_status is not None and not met:
+            self._state_var.set('Waiting for timer and dry air')
+        elif not timer_done:
+            self._state_var.set('Waiting for timer')
+        elif not met:
+            self._state_var.set('Waiting for dry air')
+        if timer_done and (met or not usable):
+            self._proceed('ready')
             return
-        self._remaining -= 1
+        if self._remaining > 0:
+            self._remaining -= 1
         self.after(1000, self._tick)
 
-    def _proceed(self) -> None:
+    def _proceed(self, outcome: str) -> None:
         if self._done:
             return
         self._done = True
         self.grab_release()
         self.destroy()
-        self._on_proceed()
+        self._on_proceed(outcome)
 
 
 # ---------------------------------------------------------------------------
@@ -1166,8 +1285,15 @@ class AutomateFTIR(tk.Tk):
             wn_range=(500.0, 1700.0),
             temp_spread=0.0,
         )
-        self._purge_delay_var   = tk.IntVar(value=PURGE_DELAY_S)
-        self._purge_enabled_var = tk.BooleanVar(value=True)
+        # Pre-collection wait, one set of settings per mode; the toolbar
+        # controls are rebound to the current mode by _refresh_buttons.
+        # Defaults keep the previous behaviour: T/R timer on, Emission none.
+        self._purge_settings: dict[str, dict[str, tk.Variable]] = {
+            mode: {'enabled': tk.BooleanVar(value=mode != 'Emission'),
+                   'delay':   tk.IntVar(value=PURGE_DELAY_S),
+                   'dry':     tk.BooleanVar(value=True)}
+            for mode in ('Emission', 'Transmission', 'Reflectance')
+        }
         self._bb_type_var      = tk.StringVar(value='bbwarm')   # 'bbwarm' | 'bbhot'
         self._emcal_result:    dict | None = None
         self._tracal_result: dict | None = None
@@ -1194,12 +1320,53 @@ class AutomateFTIR(tk.Tk):
         # ── Measurement-mode MM sampling ──────────────────────────────────
         self._mm_measurement_samples:    dict[int, list[float]] = {}
         self._mm_measurement_timestamps: list[datetime]         = []
+        # Air snapshot taken with each multimeter sample, for its live-log row.
+        self._mm_measurement_air: list[dict | None]             = []
         self._stop_mm_measurement  = threading.Event()
         self._mm_sample_thread: threading.Thread | None = None
 
         # ── Hardware controllers ──────────────────────────────────────────
         self._mm   = MultimeterController(MULTIMETER_ADDRESS)
         self._spec = SpectrometerController(OMNIC_SERVER_NAME, OMNIC_TOPIC_NAME)
+
+        # ── Air sensors (Phidget HUM1001, optional) ───────────────────────
+        # Section absent -> no panel, no controller.  Present but disabled ->
+        # panel saying so, no controller.  Read once at startup: the settings
+        # dialog does not edit this section.
+        self._air_cfg: dict | None = _CFG.get('phidgets')
+        self._air: PhidgetController | None = controller_from_config(self._air_cfg)
+        self._air_roles: list[str] = (
+            [r for r in _AIR_ROLES if r in self._air_cfg['sensors']]
+            if self._air_cfg else [])
+        self._air_rh_vars: dict[str, tk.StringVar] = {
+            r: tk.StringVar(value='—') for r in self._air_roles}
+        self._air_t_vars: dict[str, tk.StringVar] = {
+            r: tk.StringVar(value='—') for r in self._air_roles}
+        self._air_mode_var          = tk.StringVar(value='live')   # 'live' | 'sample'
+        self._air_last_updated_var  = tk.StringVar(value='—')
+        self._air_status_var        = tk.StringVar(value='—')
+        self._air_log_var           = tk.StringVar(value='—')
+        self._air_tick_count        = 0
+        # Wait-for-dry: resolved settings (None without an enabled phidgets
+        # section), the latest readings, and per role the monotonic time its
+        # current unbroken run of 0.00 %RH began (None = not at 0.00 now).
+        self._purge_gate: dict | None = purge_gate_config(self._air_cfg)
+        self._air_latest: dict = {}
+        self._air_dry_since: dict[str, float | None] = {r: None for r in self._air_roles}
+        # 1-s air snapshots taken by _air_tick between the CollectSample
+        # command being accepted and OMNIC reporting 100 % -- the same window
+        # as start_dtime / end_dtime in measurement-info.  Main thread only.
+        self._air_collecting = False
+        self._air_coll_samples: list[tuple[datetime, dict]] = []
+        # Live-log state (main thread only): an idle air row held one tick so
+        # a multimeter sweep in the same second can supersede it; air rows
+        # buffered during a collection; the (name, is_bb) of that collection;
+        # the last second written, to keep timestamps unique.
+        self._livelog_pending: tuple[datetime, dict] | None = None
+        self._livelog_buffer: list[tuple[datetime, dict]] = []
+        self._livelog_coll: tuple[str, str] | None = None
+        self._livelog_last_sec: datetime | None = None
+        self._livelog_air_mono = float('-inf')
 
         # ── Spectra in-memory store ───────────────────────────────────────
         self._spectra_data: dict[str, dict] = {}
@@ -1364,24 +1531,36 @@ class AutomateFTIR(tk.Tk):
             mode_row, text='Bench Align', command=self._on_bench_align)
         self._btn_bench_align.pack(side=tk.LEFT, padx=(4, 0))
 
-        # Purge delay — shown only in T/R modes, hidden in Emission.
+        # Pre-collection wait: minimum timer and (with air sensors) Wait for
+        # dry.  Shown in every mode; _refresh_buttons binds the controls to
+        # the current mode group's settings.
+        tr = self._purge_settings['Transmission']
         self._purge_frame = ttk.Frame(mode_row)
         ttk.Separator(self._purge_frame, orient=tk.VERTICAL).pack(
             side=tk.LEFT, fill=tk.Y, padx=(10, 4), pady=2)
-        ttk.Checkbutton(
+        self._purge_check = ttk.Checkbutton(
             self._purge_frame,
             text='Purge delay:',
-            variable=self._purge_enabled_var,
+            variable=tr['enabled'],
             command=self._on_purge_toggle,
-        ).pack(side=tk.LEFT)
+        )
+        self._purge_check.pack(side=tk.LEFT)
         self._purge_spinbox = ttk.Spinbox(
             self._purge_frame,
-            textvariable=self._purge_delay_var,
+            textvariable=tr['delay'],
             from_=0, to=300, increment=5, width=4,
         )
         self._purge_spinbox.pack(side=tk.LEFT, padx=(4, 2))
         ttk.Label(self._purge_frame, text='s').pack(side=tk.LEFT)
-        # Not packed initially; _refresh_buttons shows/hides this frame.
+        self._dry_check: ttk.Checkbutton | None = None
+        if self._purge_gate is not None:
+            self._dry_check = ttk.Checkbutton(
+                self._purge_frame,
+                text='Wait for dry',
+                variable=tr['dry'],
+            )
+            self._dry_check.pack(side=tk.LEFT, padx=(10, 0))
+        # Not packed initially; _refresh_buttons packs this frame.
 
         # ── Row 1: collection | name | processing | save folder ────────────
         btn_row = ttk.Frame(top)
@@ -1667,12 +1846,108 @@ class AutomateFTIR(tk.Tk):
             command=self._on_delete_all_spectra,
         ).pack(side=tk.LEFT)
 
-        # ── Multimeter section ─────────────────────────────────────────────
-        self._build_multimeter_panel(right)
+        # ── Instrument readings ────────────────────────────────────────────
+        # Without a `phidgets` config section the multimeter panel stands
+        # alone, exactly as before.  With one, the multimeter and the air
+        # monitor share the space as two tabs, each with Live / Sample modes.
+        if self._air_cfg is None:
+            self._build_multimeter_panel(right)
+            return
+        nb = ttk.Notebook(right)
+        nb.pack(side=tk.TOP, fill=tk.X, padx=2, pady=(0, 2))
+        mm_tab  = ttk.Frame(nb, padding=(10, 6))
+        air_tab = ttk.Frame(nb, padding=(10, 6))
+        nb.add(mm_tab,  text='Multimeter')
+        nb.add(air_tab, text='Air monitor')
+        self._build_multimeter_panel(mm_tab, framed=False)
+        self._build_air_panel(air_tab)
 
-    def _build_multimeter_panel(self, parent: tk.Widget) -> None:
-        mm_frame = ttk.LabelFrame(parent, text='Multimeter', padding=(10, 6))
-        mm_frame.pack(side=tk.TOP, fill=tk.X, padx=2, pady=(0, 2))
+    def _build_air_panel(self, air_frame: tk.Widget) -> None:
+        """
+        Humidity / air-temperature readings, one row per bound role.
+
+        Live mode shows the driver's latest values (1 s refresh); Sample mode
+        shows the per-collection means stored with the spectrum selected in
+        the list, mirroring the multimeter panel.
+        """
+        # Columns: location | RH value | %RH | T value | °C
+        air_frame.columnconfigure(0, weight=0)
+        air_frame.columnconfigure(1, weight=1)
+        air_frame.columnconfigure(3, weight=1)
+
+        ctrl_row = ttk.Frame(air_frame)
+        ctrl_row.grid(row=0, column=0, columnspan=5, sticky=tk.EW, pady=(0, 2))
+        ttk.Radiobutton(
+            ctrl_row, text='Live', variable=self._air_mode_var, value='live',
+            command=self._on_air_mode_change,
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Radiobutton(
+            ctrl_row, text='Sample', variable=self._air_mode_var, value='sample',
+            command=self._on_air_mode_change,
+        ).pack(side=tk.LEFT)
+
+        ttk.Label(
+            air_frame, text=_AIR_CAUTION, anchor=tk.W, foreground='#b36b00',
+            font=('TkDefaultFont', 9, 'bold'),
+        ).grid(row=1, column=0, columnspan=5, sticky=tk.W, pady=(2, 4))
+
+        grid_row = 2
+        if not self._air_cfg.get('enabled'):
+            ttk.Label(
+                air_frame, text='Disabled in instrument_config.yaml',
+                anchor=tk.W, foreground='gray',
+            ).grid(row=grid_row, column=0, columnspan=5, sticky=tk.W)
+            return
+
+        for role in self._air_roles:
+            ttk.Label(air_frame, text=f'{_AIR_ROLE_LABELS[role]}:', anchor=tk.W).grid(
+                row=grid_row, column=0, sticky=tk.W, padx=(0, 4), pady=1)
+            ttk.Label(air_frame, textvariable=self._air_rh_vars[role], anchor=tk.E,
+                      font=('TkFixedFont', 11)).grid(
+                row=grid_row, column=1, sticky=tk.EW, padx=(0, 2), pady=1)
+            ttk.Label(air_frame, text='%RH', anchor=tk.W, foreground='gray').grid(
+                row=grid_row, column=2, sticky=tk.W, padx=(0, 6), pady=1)
+            ttk.Label(air_frame, textvariable=self._air_t_vars[role], anchor=tk.E,
+                      font=('TkFixedFont', 11)).grid(
+                row=grid_row, column=3, sticky=tk.EW, padx=(0, 2), pady=1)
+            ttk.Label(air_frame, text='°C', anchor=tk.W, foreground='gray').grid(
+                row=grid_row, column=4, sticky=tk.W, pady=1)
+            grid_row += 1
+
+        ttk.Separator(air_frame, orient=tk.HORIZONTAL).grid(
+            row=grid_row, column=0, columnspan=5, sticky=tk.EW, pady=(6, 2))
+        grid_row += 1
+        for label, var in (('Last updated:', self._air_last_updated_var),
+                           ('Sensors:', self._air_status_var),
+                           ('Long-term log:', self._air_log_var)):
+            ttk.Label(air_frame, text=label, anchor=tk.W, foreground='gray',
+                      font=('TkDefaultFont', 9)).grid(
+                row=grid_row, column=0, sticky=tk.W, padx=(0, 4), pady=1)
+            lbl = ttk.Label(air_frame, textvariable=var, anchor=tk.E,
+                            foreground='gray', font=('TkFixedFont', 9))
+            lbl.grid(row=grid_row, column=1, columnspan=4, sticky=tk.EW, pady=1)
+            if var is self._air_log_var:
+                self._air_log_lbl = lbl
+            grid_row += 1
+
+    def _build_multimeter_panel(self, parent: tk.Widget, framed: bool = True) -> None:
+        """
+        Build the multimeter readout.
+
+        Parameters
+        ----------
+        parent : tk.Widget
+            Container.
+        framed : bool, optional
+            True (default): a titled 'Multimeter' frame packed into *parent*,
+            the stand-alone layout.  False: grid directly into *parent*, which
+            is then a notebook tab that already carries the title.
+        """
+        if framed:
+            mm_frame = ttk.LabelFrame(parent, text='Multimeter', padding=(10, 6))
+            mm_frame.pack(side=tk.TOP, fill=tk.X, padx=2, pady=(0, 2))
+        else:
+            mm_frame = parent
         # Column 0: channel labels (fixed); column 1: values (expands to fill
         # available width); column 2: units (fixed).
         mm_frame.columnconfigure(0, weight=0)
@@ -1767,7 +2042,168 @@ class AutomateFTIR(tk.Tk):
         if _CONFIG_FIRST_RUN:
             logging.info("No instrument configuration found — prompting")
             self._on_instrument_config(first_run=True)
+        self._connect_air()
         self._auto_connect()
+
+    # -----------------------------------------------------------------------
+    # Air sensors (Phidget)
+    # -----------------------------------------------------------------------
+
+    def _connect_air(self) -> None:
+        """
+        Open the air-sensor channels and start the 1 s display refresh.
+
+        Never blocks or raises: the driver opens channels without waiting for
+        attachment, and reports a missing library or server as a status line.
+        Independent of the multimeter and OMNIC -- humidity matters in every
+        mode, so it is shown whatever else is connected.
+        """
+        if self._air is None:
+            return
+        if not self._air.connect():
+            logging.warning("Air sensors: %s", self._air.unavailable_reason)
+        self.after(_AIR_REFRESH_MS, self._air_tick)
+
+    def _air_tick(self) -> None:
+        """Main thread: refresh the air panel from the driver's cached values."""
+        if self._air is None:
+            return
+        # Attach/detach events are queued by the driver's callbacks and logged
+        # here, on the main thread (logging from the callback deadlocked Tk).
+        self._air.log_events()
+        readings = self._air.read()
+        now = datetime.now()
+        self._update_dry_tracking(readings)
+        if self._air_collecting:
+            self._air_coll_samples.append((now, readings))
+        self._live_log_air_tick(now, readings)
+        if self._air_mode_var.get() == 'live':
+            any_fresh = False
+            for role in self._air_roles:
+                r = readings.get(role)
+                rh = float('nan') if r is None else r.rh_pct
+                t  = float('nan') if r is None else r.air_temp_c
+                self._air_rh_vars[role].set('—' if np.isnan(rh) else f'{rh:.2f}')
+                self._air_t_vars[role].set('—' if np.isnan(t) else f'{t:.2f}')
+                any_fresh |= not (np.isnan(rh) and np.isnan(t))
+            if any_fresh:
+                self._air_last_updated_var.set(datetime.now().strftime('%H:%M:%S'))
+        # The full reason for an unusable driver is logged by _connect_air; the
+        # narrow panel only needs to say so.
+        self._air_status_var.set(self._air.summary() if self._air.connected
+                                 else 'unavailable (see log)')
+
+        if self._air_tick_count % _AIR_LOG_CHECK_EVERY == 0:
+            self._update_air_log_status()
+        self._air_tick_count += 1
+        self.after(_AIR_REFRESH_MS, self._air_tick)
+
+    def _update_dry_tracking(self, readings: dict) -> None:
+        """
+        Track, per role, how long it has read 0.00 %RH without a break.
+
+        Called by _air_tick once a second.  Any reading above 0.00, or none
+        (unavailable / stale), ends the run; the hold restarts from zero.
+        """
+        self._air_latest = readings
+        mono = time.monotonic()
+        for role in self._air_roles:
+            r = readings.get(role)
+            dry = (r is not None and not np.isnan(r.rh_pct) and r.rh_pct < _DRY_RH_PCT)
+            if not dry:
+                self._air_dry_since[role] = None
+            elif self._air_dry_since[role] is None:
+                self._air_dry_since[role] = mono
+
+    @staticmethod
+    def _purge_group(mode: str) -> str:
+        """Key of *mode* in ``_purge_settings`` (one settings group per mode)."""
+        return mode
+
+    def _purge_gate_roles(self, mode: str) -> list[str]:
+        """Gating roles for *mode*; empty without air sensors."""
+        if self._purge_gate is None:
+            return []
+        return list(self._purge_gate[PURGE_GATE_ROLE_KEYS[mode]])
+
+    def _dry_gate_status(self, roles: list[str]) -> dict:
+        """
+        Current state of the humidity gate over *roles*.
+
+        Returns
+        -------
+        dict
+            ``roles`` (the gating roles), ``rh`` (role -> latest %RH, NaN if
+            none, for every configured role), ``dry_for`` (gating role ->
+            seconds at 0.00, or None), ``available`` (driver connected and
+            every gating role has a current reading) and ``met`` (available
+            and every gating role held 0.00 for the hold time).
+        """
+        mono = time.monotonic()
+        rh = {r: (self._air_latest[r].rh_pct if r in self._air_latest else float('nan'))
+              for r in self._air_roles}
+        dry_for = {r: (None if self._air_dry_since.get(r) is None
+                       else mono - self._air_dry_since[r]) for r in roles}
+        available = (self._air is not None and self._air.connected
+                     and all(not np.isnan(rh.get(r, float('nan'))) for r in roles))
+        hold = self._purge_gate['hold_s'] if self._purge_gate else 0.0
+        met = available and all(d is not None and d >= hold for d in dry_for.values())
+        return {'roles': list(roles), 'rh': rh, 'dry_for': dry_for,
+                'available': available, 'met': met}
+
+    def _on_air_mode_change(self) -> None:
+        """Switch the air tab between live values and the selected spectrum's stats."""
+        if self._air_mode_var.get() == 'live':
+            # Repopulated by the next tick (within 1 s); blank until then
+            # rather than show the previous spectrum's values as if live.
+            for role in self._air_roles:
+                self._air_rh_vars[role].set('—')
+                self._air_t_vars[role].set('—')
+        else:
+            self._display_selected_spectrum_air()
+
+    def _display_selected_spectrum_air(self) -> None:
+        """
+        Show the per-collection air means stored with the selected spectrum.
+
+        ``air_stats`` is ``{role: {'rh': {...}, 'airT': {...}}}`` with
+        mean/std/min/max per quantity, filled at collection and on session
+        load.  Spectra collected before air monitoring existed have none and
+        show '—'.
+        """
+        name  = self._selected_spectrum_name()
+        stats = self._spectra_data.get(name, {}).get('air_stats', {}) if name else {}
+        for role in self._air_roles:
+            for qty, var in (('rh', self._air_rh_vars[role]), ('airT', self._air_t_vars[role])):
+                s = stats.get(role, {}).get(qty, {})
+                mean = s.get('mean', '')
+                var.set(f'{mean:.2f}' if isinstance(mean, float) and not np.isnan(mean) else '—')
+        self._air_last_updated_var.set(name if (name and stats) else '—')
+
+    def _update_air_log_status(self) -> None:
+        """
+        Show how long ago the background logger last wrote.
+
+        The GUI is not the long-term monitor -- it runs only while open -- so
+        this line is how an operator notices the logger has stopped.
+        """
+        longterm = self._air_cfg['longterm']
+        interval = float(longterm['summary_interval_s'])
+        try:
+            files = list(Path(longterm['directory']).glob('phidget_longterm_*.csv'))
+            newest = max((f.stat().st_mtime for f in files), default=None)
+        except OSError:
+            newest = None
+        if newest is None:
+            text, colour = 'no files found', 'red'
+        else:
+            age = time.time() - newest
+            stale = age > _AIR_LOG_STALE_INTERVALS * interval
+            text = (f'last write {age:.0f} s ago' if age < 120
+                    else f'last write {age / 60:.0f} min ago')
+            colour = 'red' if stale else 'dark green'
+        self._air_log_var.set(text)
+        self._air_log_lbl.config(foreground=colour)
 
     def _auto_connect(self) -> None:
         """Connect to the multimeter; connect to OMNIC if already open, else launch it."""
@@ -1963,12 +2399,85 @@ class AutomateFTIR(tk.Tk):
         sample_name: str = '',
         is_bb: str = '',
     ) -> None:
-        """Append one timestamped row to the live multimeter log CSV.
+        """Append one timestamped multimeter row to the live log CSV.
 
         No-op in Transmission / Reflectance modes — multimeter data is not
-        collected or logged outside Emission mode.
+        collected or logged outside Emission mode.  With air sensors the row
+        also carries the air snapshot of the same moment (option B: one row
+        per timestamp); a pending air-only row for the same second is
+        superseded by it.
         """
         if self._save_fdir is None or self._mode_var.get() != 'Emission':
+            return
+        ts = ts or datetime.now()
+        air = self._air.read() if self._air is not None else None
+        if self._air_cfg is not None and self._livelog_coll is not None:
+            # A live-poll sweep during the pre-collection wait: buffer it with
+            # the collection's air rows, which are written when the collection
+            # ends -- writing it now would put a later timestamp ahead of them
+            # and the unique-timestamp rule would then drop them.
+            name, bb = self._livelog_coll
+            self._livelog_buffer.append(
+                (ts, self._live_log_row(ts, readings, air, name, bb)))
+            return
+        row = self._live_log_row(ts, readings, air, sample_name, is_bb)
+        pending, self._livelog_pending = self._livelog_pending, None
+        if pending is not None and pending[0].replace(microsecond=0) != ts.replace(microsecond=0):
+            self._live_log_write([pending])
+        self._live_log_write([(ts, row)])
+
+    # -- Live log: shared by multimeter and air rows -------------------------
+    #
+    # Format (decided 2026-10-13, "option B"): the multimeter columns exactly
+    # as before, then -- only when air sensors are configured -- rh_<role>,
+    # airT_<role> per role and iso_time LAST.  One row per second: a
+    # multimeter sweep row carries the air snapshot of that moment; air-only
+    # rows (10 s during a collection, 60 s otherwise) leave channel_* blank,
+    # because the multimeter was not read then (never forward-filled).
+    # Without a `phidgets` section the file is byte-identical to earlier
+    # versions.
+
+    def _live_log_columns(self) -> list[str]:
+        """Live-log header for this configuration, in order."""
+        cols = ['dtime', 'sample_name', 'is_bb'] + [f'channel_{ch}' for ch in _PANEL_ORDER]
+        if self._air_cfg is not None:
+            cols += _air_rec.live_log_air_columns() + [_air_rec.ISO_TIME]
+        return cols
+
+    def _live_log_row(
+        self,
+        ts: datetime,
+        mm: dict[int, float] | None = None,
+        air: dict | None = None,
+        sample_name: str = '',
+        is_bb: str = '',
+    ) -> dict[str, str]:
+        """
+        One live-log row by column name.
+
+        Multimeter values are written as ``str(value)`` -- what ``csv.writer``
+        wrote before, ``'nan'`` included -- so multimeter rows are unchanged.
+        """
+        row = {'dtime': ts.strftime('%H:%M:%S'), 'sample_name': sample_name, 'is_bb': is_bb}
+        if mm is not None:
+            for ch in _PANEL_ORDER:
+                row[f'channel_{ch}'] = str(mm.get(ch, ''))
+        if self._air_cfg is not None:
+            row.update(_air_rec.air_snapshot_cells(air))
+            row[_air_rec.ISO_TIME] = _air_rec.iso_time(ts)
+        return row
+
+    def _live_log_write(self, rows: list[tuple[datetime, dict[str, str]]]) -> None:
+        """
+        Append *rows* (time-ordered ``(timestamp, row)``) to the live log.
+
+        With air sensors configured, timestamps are kept unique per second:
+        rows of one batch falling in the same second are merged (blank cells
+        filled from the other row), and a row not after the last one written
+        is dropped -- from the live log only; collection statistics are
+        computed separately and are unaffected.
+        """
+        if self._save_fdir is None or not rows:
             return
         log_path = self._save_fdir / f'{self._save_fdir.name}-live-log.csv'
         try:
@@ -1976,17 +2485,67 @@ class AutomateFTIR(tk.Tk):
         except OSError as exc:
             logging.warning("Could not ensure save folder for live log: %s", exc)
             return
-        is_new   = not log_path.exists()
-        channels = sorted(readings.keys())
-        headers  = ['dtime', 'sample_name', 'is_bb'] + [f'channel_{ch}' for ch in channels]
-        row      = [(ts or datetime.now()).strftime('%H:%M:%S'), sample_name, is_bb] + [
-            readings.get(ch, '') for ch in channels
-        ]
-        with open(log_path, 'a', newline='') as fh:
-            writer = csv.writer(fh)
-            if is_new:
-                writer.writerow(headers)
-            writer.writerow(row)
+        if self._air_cfg is None:
+            out = [row for _ts, row in rows]          # behaviour as before
+        else:
+            merged: dict[datetime, dict[str, str]] = {}
+            for ts, row in sorted(rows, key=lambda tr: tr[0]):
+                sec = ts.replace(microsecond=0)
+                if sec in merged:
+                    for k, v in row.items():
+                        if v and not merged[sec].get(k):
+                            merged[sec][k] = v
+                else:
+                    merged[sec] = dict(row)
+            out = []
+            for sec, row in merged.items():
+                if self._livelog_last_sec is not None and sec <= self._livelog_last_sec:
+                    logging.debug("Live log: row at %s dropped (not after last row)", sec)
+                    continue
+                out.append(row)
+                self._livelog_last_sec = sec
+        try:
+            _air_rec.append_rows(log_path, out, self._live_log_columns())
+        except OSError as exc:
+            logging.warning("Could not write live log %s: %s", log_path, exc)
+
+    def _live_log_air_tick(self, now: datetime, readings: dict) -> None:
+        """
+        Called by _air_tick every second: emit air-only live-log rows.
+
+        During a collection (from the Collect click to save or abort, so the
+        T/R purge countdown is included) rows are buffered every
+        ``_LIVE_LOG_AIR_COLLECTION_S`` and written merged with the multimeter
+        samples at the end.  Otherwise a row is made every
+        ``_LIVE_LOG_AIR_IDLE_S`` and held for one tick, so a multimeter sweep
+        in the same second can supersede it.
+        """
+        self._live_log_flush_pending()
+        if self._save_fdir is None:
+            return
+        mono = time.monotonic()
+        if self._livelog_coll is not None:
+            if mono - self._livelog_air_mono >= _LIVE_LOG_AIR_COLLECTION_S:
+                name, is_bb = self._livelog_coll
+                self._livelog_buffer.append(
+                    (now, self._live_log_row(now, None, readings, name, is_bb)))
+                self._livelog_air_mono = mono
+        elif mono - self._livelog_air_mono >= _LIVE_LOG_AIR_IDLE_S:
+            self._livelog_pending = (now, self._live_log_row(now, None, readings))
+            self._livelog_air_mono = mono
+
+    def _live_log_flush_pending(self) -> None:
+        """Write the held idle air row now (before a folder change or exit)."""
+        pending, self._livelog_pending = self._livelog_pending, None
+        if pending is not None:
+            self._live_log_write([pending])
+
+    def _live_log_flush_collection(self, mm_rows: list[tuple[datetime, dict]]) -> None:
+        """Write a collection's buffered air rows merged with its multimeter rows."""
+        rows = mm_rows + self._livelog_buffer
+        self._livelog_buffer = []
+        self._livelog_coll = None
+        self._live_log_write(sorted(rows, key=lambda tr: tr[0]))
 
     def _on_mm_mode_change(self) -> None:
         """Start or stop live polling when the Live / Sample radio changes."""
@@ -2313,6 +2872,7 @@ class AutomateFTIR(tk.Tk):
         name: str,
         mm_stats: dict | None = None,
         is_bb: bool = False,
+        air_stats: dict | None = None,
     ) -> None:
         """
         Store a spectrum (with optional mm_stats) and update the listbox and plot.
@@ -2330,6 +2890,8 @@ class AutomateFTIR(tk.Tk):
             Per-channel statistics dict from :meth:`_compute_mm_stats`.
         is_bb : bool
             True if this spectrum is a blackbody measurement.
+        air_stats : dict or None
+            Per-role air statistics from ``air_records.compute_air_stats``.
         """
         if name not in self._spectra_data:
             self._spectra_lb.insert(tk.END, name)
@@ -2338,6 +2900,7 @@ class AutomateFTIR(tk.Tk):
         self._spectra_data[name] = {
             **spectrum,
             'mm_stats': mm_stats or {},
+            'air_stats': air_stats or {},
             'is_bb':    is_bb,
             'is_bkg':   self._active_collection_is_bkg,
             'is_blank': self._active_collection_is_blank,
@@ -2350,6 +2913,8 @@ class AutomateFTIR(tk.Tk):
         self._redraw_plot()
         if self._mm_mode_var.get() == 'sample':
             self._display_selected_spectrum_channels()
+        if self._air_cfg is not None and self._air_mode_var.get() == 'sample':
+            self._display_selected_spectrum_air()
 
     def _on_color_scheme_change(self, _event=None) -> None:
         """Update the sample color cycle and redraw."""
@@ -2638,6 +3203,7 @@ class AutomateFTIR(tk.Tk):
         folder : Path
             Session folder chosen by the user.
         """
+        self._live_log_flush_pending()    # belongs to the previous folder
         self._save_fdir = folder
         self._save_fdir_var.set(str(folder))
         try:
@@ -2772,7 +3338,8 @@ class AutomateFTIR(tk.Tk):
         rows : list of dict
             Rows from the measurement-info CSV, in order.
         """
-        loaded:   list[tuple] = []   # (name, spectrum, mm_stats, is_bb, is_bkg, is_blank, mode)
+        # (name, spectrum, mm_stats, is_bb, is_bkg, is_blank, mode, air_stats)
+        loaded:   list[tuple] = []
         n_missing = 0
 
         for row in rows:
@@ -2791,7 +3358,10 @@ class AutomateFTIR(tk.Tk):
                 is_bkg   = bool(int(row.get('is_bkg',   '0') or '0'))
                 is_blank = bool(int(row.get('is_blank', '0') or '0'))
                 mode     = row.get('mode', self._mode_var.get()) or self._mode_var.get()
-                loaded.append((name, spectrum, mm_stats, is_bb, is_bkg, is_blank, mode))
+                # Empty for rows written before air monitoring existed.
+                air_stats = _air_rec.parse_air_stats(row)
+                loaded.append((name, spectrum, mm_stats, is_bb, is_bkg, is_blank, mode,
+                               air_stats))
             except Exception as exc:
                 logging.error("Load: failed to read %s: %s", csv_file, exc)
                 n_missing += 1
@@ -2811,16 +3381,18 @@ class AutomateFTIR(tk.Tk):
         Parameters
         ----------
         loaded : list of tuple
-            Each element: ``(name, spectrum, mm_stats, is_bb, is_bkg, is_blank, mode)``.
+            Each element: ``(name, spectrum, mm_stats, is_bb, is_bkg, is_blank,
+            mode, air_stats)``.
         n_missing : int
             Number of spectrum files that were absent from the folder.
         """
-        for name, spectrum, mm_stats, is_bb, is_bkg, is_blank, mode in loaded:
+        for name, spectrum, mm_stats, is_bb, is_bkg, is_blank, mode, air_stats in loaded:
             if name not in self._spectra_data:
                 self._spectra_lb.insert(tk.END, name)
             self._spectra_data[name] = {
                 **spectrum,
                 'mm_stats': mm_stats,
+                'air_stats': air_stats,
                 'is_bb':    is_bb,
                 'is_bkg':   is_bkg,
                 'is_blank': is_blank,
@@ -2870,6 +3442,7 @@ class AutomateFTIR(tk.Tk):
         )
         if not chosen:
             return
+        self._live_log_flush_pending()    # belongs to the previous folder
         self._save_fdir = Path(chosen)
         self._save_fdir_var.set(str(self._save_fdir))
         logging.info("Save folder set: %s", self._save_fdir)
@@ -2936,10 +3509,17 @@ class AutomateFTIR(tk.Tk):
         self._coll_proc_sep.pack(side=tk.LEFT, fill=tk.Y, padx=8, pady=2)
         self._proc_frame.pack(side=tk.LEFT, padx=(0, 4))
 
-        # Purge delay spinbox: visible only in T/R modes (packed after proc_frame).
+        # Pre-collection wait controls, bound to this mode group's settings.
         self._purge_frame.pack_forget()
-        if mode != 'Emission':
-            self._purge_frame.pack(side=tk.LEFT, padx=(4, 0))
+        self._purge_frame.pack(side=tk.LEFT, padx=(4, 0))
+        group = self._purge_settings[self._purge_group(mode)]
+        self._purge_check.config(variable=group['enabled'])
+        self._purge_spinbox.config(textvariable=group['delay'])
+        self._on_purge_toggle()
+        if self._dry_check is not None:
+            roles = self._purge_gate_roles(mode)
+            self._dry_check.config(variable=group['dry'],
+                                   state='normal' if roles else 'disabled')
 
         # Switch processing button — one visible at a time inside _proc_frame.
         for btn, target_mode in (
@@ -3103,6 +3683,8 @@ class AutomateFTIR(tk.Tk):
         self._redraw_plot()
         if self._mm_mode_var.get() == 'sample':
             self._display_selected_spectrum_channels()
+        if self._air_cfg is not None and self._air_mode_var.get() == 'sample':
+            self._display_selected_spectrum_air()
 
     def _selected_spectrum_name(self) -> str | None:
         """Return the name of the currently selected listbox entry, or None."""
@@ -3435,10 +4017,13 @@ class AutomateFTIR(tk.Tk):
         if self._mode_var.get() == 'Emission' and not self._mm.connected:
             if not self._warn_mm_disconnected(is_bb):
                 return
-        if name in self._spectra_data:
+        saved_where = self._name_saved_in_folder(name)
+        if name in self._spectra_data or saved_where:
+            where = ('' if name in self._spectra_data else
+                     f'\n\nIt was saved earlier in this session folder ({saved_where}).')
             overwrite = messagebox.askyesno(
                 'Duplicate name',
-                f'A spectrum named "{name}" already exists.\n\n'
+                f'A spectrum named "{name}" already exists.{where}\n\n'
                 'Overwrite it (replaces the plot entry, the .CSV file, and '
                 'the measurement-info row)?\n\n'
                 'Choose "No" to cancel and enter a different name.',
@@ -3454,6 +4039,15 @@ class AutomateFTIR(tk.Tk):
         mode = self._mode_var.get()
         kind = ('BB' if is_bb else 'blank' if is_blank else 'bkg' if is_bkg else 'sample')
         logging.info("Collection started: %s  [mode=%s, type=%s]", name, mode, kind)
+        # Live log: from here until save/abort, air rows are buffered at the
+        # collection cadence (the T/R purge countdown included) and written
+        # merged with the multimeter samples at the end.
+        if self._livelog_pending is not None:
+            self._live_log_write([self._livelog_pending])
+            self._livelog_pending = None
+        self._livelog_coll      = (name, str(int(is_bb)))
+        self._livelog_buffer    = []
+        self._livelog_air_mono  = float('-inf')
         self._collection_active          = True
         self._active_collection_mode     = self._mode_var.get()
         self._active_collection_is_blank = is_blank
@@ -3461,48 +4055,172 @@ class AutomateFTIR(tk.Tk):
         self._refresh_buttons()
 
         if self._active_collection_mode == 'Emission':
-            # Pause live poll; measurement sampling thread takes over during collection.
-            self._stop_live_poll()
-            # Reset sample accumulators for this collection.
-            self._mm_measurement_samples    = {ch: [] for ch in _PANEL_ORDER}
-            self._mm_measurement_timestamps = []
-            self._stop_mm_measurement.clear()
-            self._status_var.set('Reading multimeter…')
-            threading.Thread(
-                target=self._coll_read_mm,
-                args=(name, is_bb),
-                daemon=True,
-            ).start()
+            # Optional wait (timer / dry air) first, while the live poll keeps
+            # running; then the multimeter bracket and collection.
+            self.after(0, lambda: self._coll_purge_delay(
+                name, is_bb, lambda: self._coll_begin_emission(name, is_bb)))
         else:
             # Transmission / Reflectance: no MM sampling.
             # Show the purge countdown before starting the DDE command.
-            self.after(0, lambda: self._coll_purge_delay(name, is_bb))
+            self.after(0, lambda: self._coll_purge_delay(
+                name, is_bb, lambda: self._coll_start_collect(name, is_bb)))
 
-    # -- Step 1a: purge equilibration countdown (T/R, main thread) -----------
+    def _name_saved_in_folder(self, name: str) -> str:
+        """
+        Where *name* is already saved in the current session folder, if anywhere.
+
+        The in-memory check (``_spectra_data``) misses spectra saved before
+        the GUI was restarted: resuming a folder only counts its rows.  This
+        looks on disk -- the measurement-info ``sample_name`` column and the
+        ``<name>.CSV`` file (case-insensitive on Windows, as OMNIC would
+        overwrite it).
+
+        Returns
+        -------
+        str
+            e.g. ``'measurement-info row, bbhot.CSV'``; empty if not found or
+            the folder cannot be read (the latter logged, never raised).
+        """
+        if self._save_fdir is None:
+            return ''
+        found = []
+        info = self._save_fdir / f'{self._save_fdir.name}-measurement-info.csv'
+        try:
+            if info.exists():
+                with open(info, 'r', newline='') as fh:
+                    if any(r.get('sample_name') == name for r in csv.DictReader(fh)):
+                        found.append('measurement-info row')
+            spectrum = self._save_fdir / f'{name}.CSV'
+            if spectrum.exists():
+                found.append(spectrum.name)
+        except OSError as exc:
+            logging.warning("Duplicate-name check could not read %s: %s", self._save_fdir, exc)
+        return ', '.join(found)
+
+    def _coll_begin_emission(self, name: str, is_bb: bool) -> None:
+        """Main thread: Emission after the pre-collection wait.
+
+        Pauses the live poll (the measurement sampling thread takes over),
+        resets the sample accumulators and starts the pre-collection
+        multimeter read, which then starts the collection.
+        """
+        self._stop_live_poll()
+        self._mm_measurement_samples    = {ch: [] for ch in _PANEL_ORDER}
+        self._mm_measurement_timestamps = []
+        self._mm_measurement_air        = []
+        self._stop_mm_measurement.clear()
+        self._status_var.set('Reading multimeter…')
+        threading.Thread(
+            target=self._coll_read_mm,
+            args=(name, is_bb),
+            daemon=True,
+        ).start()
+
+    # -- Step 1a: pre-collection wait: purge timer and/or dry air (main thread)
 
     def _on_purge_toggle(self) -> None:
         """Enable or disable the purge delay spinbox to match the checkbutton state."""
+        group = self._purge_settings[self._purge_group(self._mode_var.get())]
         self._purge_spinbox.config(
-            state='normal' if self._purge_enabled_var.get() else 'disabled')
+            state='normal' if group['enabled'].get() else 'disabled')
 
-    def _coll_purge_delay(self, name: str, is_bb: bool) -> None:
-        """Main thread: show purge countdown dialog, then start collection.
+    def _coll_purge_delay(
+        self, name: str, is_bb: bool, then: 'Callable[[], None]',
+    ) -> None:
+        """Main thread: optional wait before a collection, then call *then*.
 
-        Called only for T/R modes.  Shutters are always open (manual mode set
-        in the ``.exp`` file), so this delay purely allows residual H₂O/CO₂ to
-        clear from the sample compartment after it was opened.
-        If the purge delay is disabled via the checkbutton, collection starts
-        immediately without a countdown.
+        Two conditions, set per mode group in the toolbar:
+
+        * **Purge delay** -- a minimum countdown.  In T/R the shutters are
+          always open (manual mode in the ``.exp`` file), so this purely lets
+          residual H2O/CO2 clear after the sample compartment was opened.
+        * **Wait for dry** (with air sensors) -- every gating sensor of the
+          mode has read 0.00 %RH for ``phidgets.purge_gate.hold_s``.
+
+        With neither, the collection starts at once.  With Wait for dry
+        only, no dialog is shown if the sensors are already dry.  If the
+        gating sensors are unavailable the wait falls back to the timer
+        alone, as without air sensors.  Each wait is logged with how it ended
+        and the gating readings at that moment.
         """
-        if not self._purge_enabled_var.get():
-            self._coll_start_collect(name, is_bb)
+        mode   = self._active_collection_mode
+        group  = self._purge_settings[self._purge_group(mode)]
+        try:
+            delay_s = int(group['delay'].get()) if group['enabled'].get() else 0
+        except (tk.TclError, ValueError):
+            logging.warning("Purge delay is not a whole number of seconds; no timer")
+            delay_s = 0
+        roles = self._purge_gate_roles(mode) if group['dry'].get() else []
+        gate = (lambda: self._dry_gate_status(roles)) if roles else None
+
+        if gate is not None and not gate()['available']:
+            st = gate()
+            missing = [r for r in roles if np.isnan(st['rh'].get(r, float('nan')))] or roles
+            logging.warning(
+                "Wait for dry: %s unavailable — %s", ', '.join(missing),
+                'timer only' if delay_s > 0 else 'not waiting')
+            gate = None
+        if delay_s <= 0 and gate is None:
+            then()
             return
-        self._status_var.set('Waiting for purge equilibration…')
-        _PurgeCountdownDialog(
+        if delay_s <= 0 and gate()['met']:
+            logging.info("Wait for dry: already dry (%s)", self._dry_gate_summary(roles))
+            then()
+            return
+
+        info = ([r for r in _GATE_INFO_ROLES.get(mode, ())
+                 if r in self._air_roles and r not in roles]
+                if gate is not None else [])
+        if mode == 'Emission':
+            message = ('Waiting for dry air on the beam path\n'
+                       'before starting the collection.')
+        elif mode == 'Reflectance':
+            message = ('Waiting for the accessory purge\n'
+                       'before starting the collection.\n'
+                       '(The sample compartment sensor is off the\n'
+                       'accessory beam path: shown for information.)')
+        else:
+            message = ('Sample compartment opened.\n'
+                       'Waiting for purge to equilibrate\n'
+                       'before starting the collection.')
+        self._status_var.set('Waiting for purge equilibration…' if gate is None
+                             else 'Waiting for dry air…')
+        logging.info("Pre-collection wait started: timer %s, wait for dry %s",
+                     f'{delay_s} s' if delay_s > 0 else 'off',
+                     'on (' + ', '.join(roles) + ')' if gate is not None else 'off')
+        started = time.monotonic()
+
+        def _done(outcome: str) -> None:
+            waited = time.monotonic() - started
+            how = 'Proceed Now' if outcome == 'manual' else (
+                'dry' if gate is not None and gate()['available'] else 'timer')
+            if gate is not None:
+                logging.info("Pre-collection wait: %.0f s, ended by %s (%s)",
+                             waited, how, self._dry_gate_summary(roles))
+            else:
+                logging.info("Pre-collection wait: %.0f s, ended by %s", waited, how)
+            then()
+
+        _PurgeWaitDialog(
             parent=self,
-            delay_s=self._purge_delay_var.get(),
-            on_proceed=lambda: self._coll_start_collect(name, is_bb),
+            message=message,
+            delay_s=delay_s,
+            gate_status=gate,
+            info_roles=info,
+            hold_s=self._purge_gate['hold_s'] if self._purge_gate else 0.0,
+            on_proceed=_done,
         )
+
+    def _dry_gate_summary(self, roles: list[str]) -> str:
+        """'role 0.00 %RH (dry 23 s), ...' for the log."""
+        st = self._dry_gate_status(roles)
+        parts = []
+        for r in roles:
+            rh = st['rh'].get(r, float('nan'))
+            d = st['dry_for'].get(r)
+            parts.append(f"{r} {'—' if np.isnan(rh) else f'{rh:.2f}'} %RH"
+                         + ('' if d is None else f' (0.00 for {d:.0f} s)'))
+        return ', '.join(parts)
 
     # -- Step 1b: pre-collection MM read (background, Emission only) ----------
 
@@ -3534,6 +4252,9 @@ class AutomateFTIR(tk.Tk):
             self._spec.start_collect(name)
             start_dtime = datetime.now()
             self._coll_start_time = start_dtime
+            # Air statistics cover the collection itself, in every mode.
+            self._air_coll_samples = []
+            self._air_collecting = self._air is not None
             self.after(1000, self._elapsed_tick)
             # Start high-frequency measurement sampling only in Emission mode.
             if self._active_collection_mode == 'Emission':
@@ -3639,6 +4360,7 @@ class AutomateFTIR(tk.Tk):
         result spectrum the moment collection finishes, so the command may
         NACK.  We log the NACK as a warning and proceed to ``[Export]``.
         """
+        self._air_collecting = False   # end_dtime reached: close the air window
         # [Display] — non-fatal; OMNIC may already have auto-displayed the result.
         try:
             self._spec.display()
@@ -3709,6 +4431,7 @@ class AutomateFTIR(tk.Tk):
         out_csv: str,
     ) -> None:
         """Main thread: compute stats, hide in OMNIC, write log row, load plot."""
+        mm_rows: list[tuple[datetime, dict]] = []
         if self._active_collection_mode == 'Emission':
             # All _on_measurement_sample after() callbacks have executed (FIFO queue),
             # so _mm_measurement_samples and timestamps are complete.
@@ -3719,17 +4442,26 @@ class AutomateFTIR(tk.Tk):
                     for ch in _PANEL_ORDER
                     if i < len(self._mm_measurement_samples.get(ch, []))
                 }
-                self._append_live_log(
-                    sample, ts, sample_name=name, is_bb=str(int(is_bb)))
+                air = (self._mm_measurement_air[i]
+                       if i < len(self._mm_measurement_air) else None)
+                mm_rows.append((ts, self._live_log_row(
+                    ts, sample, air, sample_name=name, is_bb=str(int(is_bb)))))
             stats = self._compute_mm_stats()
         else:
             stats = {}
+        # Multimeter rows (Emission) and the air rows buffered since the
+        # Collect click, merged in time order -- in every mode.
+        self._live_log_flush_collection(mm_rows)
+        # Air statistics in every mode (empty when no sensors are configured).
+        air_stats, n_air = _air_rec.compute_air_stats(
+            [r for _ts, r in self._air_coll_samples])
         try:
             self._spec.hide_selected()
-            self._save_measurement_row(name, is_bb, start_dtime, end_dtime, stats)
+            self._save_measurement_row(name, is_bb, start_dtime, end_dtime, stats,
+                                       air_stats, n_air)
             threading.Thread(
                 target=self._coll_load_spectrum,
-                args=(name, out_csv, stats, is_bb),
+                args=(name, out_csv, stats, is_bb, air_stats),
                 daemon=True,
             ).start()
         except Exception as exc:
@@ -3739,12 +4471,13 @@ class AutomateFTIR(tk.Tk):
 
     # -- Step 7: load spectrum into plot (background) ------------------------
 
-    def _coll_load_spectrum(self, name: str, out_csv: str, stats: dict, is_bb: bool = False) -> None:
+    def _coll_load_spectrum(self, name: str, out_csv: str, stats: dict, is_bb: bool = False,
+                            air_stats: dict | None = None) -> None:
         """Background: read exported CSV and post spectrum + stats to main thread."""
         try:
             spectrum = readOMNIC(out_csv)
-            self.after(0, lambda s=spectrum, n=name, st=stats, bb=is_bb:
-                       self._add_spectrum_to_display(s, n, st, bb))
+            self.after(0, lambda s=spectrum, n=name, st=stats, bb=is_bb, a=air_stats:
+                       self._add_spectrum_to_display(s, n, st, bb, a))
         except Exception as exc:
             logging.error("readOMNIC failed for %s: %s", out_csv, exc)
         finally:
@@ -3754,6 +4487,11 @@ class AutomateFTIR(tk.Tk):
         """Main thread: reset collection state, re-enable buttons, resume live poll."""
         logging.info("Collection ended — %s", status)
         self._coll_start_time = None   # stops the elapsed-time ticker
+        self._air_collecting  = False
+        if self._livelog_coll is not None:
+            # Aborted before save: keep the air rows already buffered (the
+            # multimeter samples of an aborted collection were never logged).
+            self._live_log_flush_collection([])
         self.set_progress(0.0, status)
         self._collection_active = False
         self._refresh_buttons()
@@ -3790,6 +4528,7 @@ class AutomateFTIR(tk.Tk):
         """Main thread: accumulate a measurement sample and refresh the display."""
         now = ts or datetime.now()
         self._mm_measurement_timestamps.append(now)
+        self._mm_measurement_air.append(self._air.read() if self._air is not None else None)
         for ch, val in readings.items():
             if ch in self._mm_measurement_samples:
                 self._mm_measurement_samples[ch].append(val)
@@ -3832,12 +4571,22 @@ class AutomateFTIR(tk.Tk):
         start_dtime: datetime,
         end_dtime: datetime,
         stats: dict[int, dict],
+        air_stats: dict | None = None,
+        n_air: int = 0,
     ) -> None:
         """
         Append one row to the session measurement log CSV.
 
         Legacy column names are preserved: ``channel_XXX`` holds the mean.
         New columns ``channel_XXX_std/min/max`` and timing fields are appended.
+
+        With air sensors configured, the 49 air columns
+        (``air_records.measurement_info_columns``) follow every existing
+        column, in all modes.  A file written before they existed has its
+        header upgraded first (old rows blank), because the analysis code reads
+        this file with pandas, which rejects rows wider than the header.
+        Without a ``phidgets`` config section the output is byte-identical to
+        earlier versions.
         """
         if self._save_fdir is None:
             return
@@ -3848,7 +4597,6 @@ class AutomateFTIR(tk.Tk):
             logging.warning("Could not ensure save folder for measurement log: %s", exc)
 
         csv_path = self._save_fdir / f'{self._save_fdir.name}-measurement-info.csv'
-        is_new   = not csv_path.exists()
 
         mode      = self._active_collection_mode
         n_samples = max(
@@ -3902,35 +4650,33 @@ class AutomateFTIR(tk.Tk):
         for ch in [101, 102, 103, 104, 105, 106, 107]:
             row += [_s(ch, 'mean'), _s(ch, 'std'), _s(ch, 'min'), _s(ch, 'max')]
 
+        # Cells by column name; None -> '' as csv.writer would write it.
+        columns = list(_HEADERS)
+        record  = {h: ('' if v is None else str(v)) for h, v in zip(_HEADERS, row)}
+        if self._air_cfg is not None:
+            columns += _air_rec.measurement_info_columns()
+            record.update(_air_rec.air_stats_row(air_stats or {}, n_air))
+
         if self._collection_overwrite and csv_path.exists():
             # Replace the existing row for this sample_name in-place.
             try:
+                header = _air_rec.upgrade_header(csv_path, columns)
                 with open(csv_path, 'r', newline='') as fh:
-                    reader = csv.DictReader(fh)
-                    existing_fieldnames = reader.fieldnames or _HEADERS
-                    existing_rows = list(reader)
+                    existing_rows = list(csv.DictReader(fh))
                 replaced = False
                 for r in existing_rows:
                     if r.get('sample_name') == name:
-                        for key, val in zip(_HEADERS, row):
-                            r[key] = val
+                        r.update(record)
                         replaced = True
                         break
-                with open(csv_path, 'w', newline='') as fh:
-                    writer = csv.DictWriter(fh, fieldnames=existing_fieldnames)
-                    writer.writeheader()
-                    writer.writerows(existing_rows)
                 if replaced:
+                    _air_rec.rewrite_rows(csv_path, header, existing_rows)
                     logging.info("Measurement row overwritten for '%s' → %s", name, csv_path)
                     return  # don't increment spectrum_count for an overwrite
             except Exception as exc:
                 logging.error("Overwrite of measurement-info failed, appending instead: %s", exc)
 
-        with open(csv_path, 'a', newline='') as fh:
-            writer = csv.writer(fh)
-            if is_new:
-                writer.writerow(_HEADERS)
-            writer.writerow(row)
+        _air_rec.append_rows(csv_path, [record], columns)
 
         logging.info("Measurement row %d written → %s",
                      self._spectrum_count, csv_path)
@@ -4006,7 +4752,7 @@ class AutomateFTIR(tk.Tk):
         finally:
             self.after(0, self._check_processing_buttons)
 
-    def _on_reflect_result(self, result: dict) -> None:
+    def _on_refcal_result(self, result: dict) -> None:
         """Main thread: store result, enable display RB, switch to Reflectance view."""
         self._refcal_result = result
         n = len(result.get('header', {}).get('sample_labels', []))
@@ -4029,8 +4775,12 @@ class AutomateFTIR(tk.Tk):
         ):
             return
         self._stop_live_poll()
+        self._live_log_flush_pending()
         self._mm.disconnect()
         self._spec.disconnect()
+        if self._air is not None:
+            self._air.disconnect()
+            self._air = None    # stops _air_tick at its next run
         logging.getLogger().removeHandler(self._log_handler)
         logging.getLogger().removeHandler(self._file_log_handler)
         self._file_log_handler.close()

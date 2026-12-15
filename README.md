@@ -76,7 +76,7 @@ For the `AutomateFTIR` GUI on Windows, install additional hardware drivers
 after activating the environment:
 
 ```bash
-pip install pyvisa pywin32
+pip install -e ".[windows]"      # pyvisa, pyvisa-py, pywin32
 ```
 
 ### AutomateFTIR first run
@@ -102,6 +102,34 @@ because the comments explaining each value sit next to it. The multimeter poll
 interval in particular is a relay-wear budget, not a refresh-rate preference —
 read the note above it before shortening it. Changing timing values takes effect
 on the next launch.
+
+### Instrument guides
+
+How AutomateFTIR talks to each piece of hardware, with setup on a new
+machine and troubleshooting:
+
+| Guide | Covers |
+|---|---|
+| [`docs/spectrometer_omnic.md`](docs/spectrometer_omnic.md) | The Nicolet FTIR, remote-controlled through OMNIC by DDE; one collection step by step; `.exp` files |
+| [`docs/multimeter_keithley.md`](docs/multimeter_keithley.md) | The Keithley 2701: blackbody PRTs and temperature probes (Emission), channel map, relay-wear budget |
+| [`docs/air_monitoring.md`](docs/air_monitoring.md) | Optional Phidget humidity sensors, network server, long-term logger |
+
+### Air humidity monitoring (optional)
+
+AutomateFTIR can read Phidget HUM1001 humidity / air-temperature sensors in
+the purged volumes: live readings in an **Air monitor** tab, an optional
+**Wait for dry** before each collection, per-collection statistics in the
+session files, and a background logger that records one row per minute,
+all the time.  The sensors are shared through the Phidget22 Network Server
+(a Windows service) and the logger runs as a scheduled task; both are set up
+by an administrator.
+
+Without a `phidgets` section in `instrument_config.yaml` none of this is
+active and AutomateFTIR behaves exactly as before.  Setup on a new machine,
+daily checks, turning it off, changing sensors and troubleshooting:
+[`docs/air_monitoring.md`](docs/air_monitoring.md).  Maintenance scripts
+(sensor discovery, labelling, baseline runs) are in `tools/phidgets/`;
+install the Python dependency with `pip install -e ".[phidgets]"`.
 
 ## Quick start
 

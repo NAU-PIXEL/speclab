@@ -81,3 +81,63 @@ data:
   # Default save folder offered in the folder picker.
   # CHANGE ME -- contains a per-machine user path.
   default_dir: C:\Users\<username>\Nextcloud\107 Storage\FTIR Data
+
+# Phidget HUM1001 air humidity/temperature sensors -- OPTIONAL SECTION.
+# Delete it on a machine without the sensors: the GUI then behaves exactly as
+# before.  With enabled: false the section is still validated in full and the
+# Air monitor tab shows "Disabled".  Setup and maintenance: docs/air_monitoring.md.
+#
+# All consumers (the long-term logger and AutomateFTIR) read the sensors
+# through the Phidget Network Server service, which owns the USB hub.  The
+# service must listen on loopback only (docs/air_monitoring.md, section 5.3);
+# no network or internet connection is needed.
+phidgets:
+  enabled: true
+
+  server:
+    address: '127.0.0.1'
+    port: 5661
+
+  # Sensor sampling interval, ms.  ONE value for every consumer: the device
+  # setting is shared by all clients of the server and the last writer wins,
+  # so a per-program value would silently change the rate for the others.
+  data_interval_ms: 250
+
+  # A reading older than this is shown and recorded as missing, never as a
+  # current value.
+  stale_after_s: 10
+
+  # Hubs by name, so replacing a hub is a one-line serial edit.
+  hubs:
+    main: {serial: 781882}          # CHANGE ME -- serial printed on the hub
+
+  # Role (location) -> hub, port, and the physical unit's mark.
+  # Roles are fixed in code (utils.AIR_ROLES): room, enclosure, chamber,
+  # mirror, spectrometer, sample_compartment.  Calibration follows the UNIT,
+  # so update `unit` whenever a sensor is swapped or moved.
+  sensors:                           # CHANGE ME -- per installation
+    room:               {hub: main, port: 5, unit: HUM-06}
+    enclosure:          {hub: main, port: 2, unit: HUM-03}
+    chamber:            {hub: main, port: 0, unit: HUM-01}
+    mirror:             {hub: main, port: 1, unit: HUM-02}
+    spectrometer:       {hub: main, port: 4, unit: HUM-05}
+    sample_compartment: {hub: main, port: 3, unit: HUM-04}
+
+  # Long-term background logger (Task Scheduler, runs as SYSTEM).
+  longterm:
+    # Local, NOT a synced folder: a continuously written file in Nextcloud
+    # risks sync conflicts.
+    directory: C:\ProgramData\speclab\humidity
+    # One row per interval with mean/min/max per role (max keeps ~1-min door
+    # events visible).  60 s ~ 140 MB/year.
+    summary_interval_s: 60
+  # Optional.  "Wait for dry" before a collection (toolbar checkbox): every
+  # gating role must read 0.00 %RH continuously for hold_s.  Absent keys take
+  # these defaults; roles must be bound under `sensors`.  Reflectance omits
+  # sample_compartment: UpIR / DiffusIR keep the lid ajar and purge
+  # themselves, so HUM-04 is off their beam path.
+  purge_gate:
+    hold_s: 15
+    transmission_roles: [sample_compartment, spectrometer]
+    reflectance_roles: [spectrometer]
+    emission_roles: [chamber, mirror, spectrometer, sample_compartment]

@@ -1,0 +1,28 @@
+phidget {
+	enabled: true
+	feature {
+		control {
+			enabled: true
+		}
+		dictionary {
+			directory: 'C:/ProgramData/Phidgets/dictionary.d'
+			enabled: true
+		}
+	}
+	logging {
+		file: 'C:/ProgramData/Phidgets/logs/Phidget22NetworkServer_networkserver.log'
+		level: 'info'
+	}
+	network {
+		ipv4 {
+			address: '127.0.0.1'
+			port: 5661
+		}
+		publish {
+			enabled: false
+		}
+	}
+	www {
+		enabled: false
+	}
+}
