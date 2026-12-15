@@ -103,6 +103,23 @@ interval in particular is a relay-wear budget, not a refresh-rate preference —
 read the note above it before shortening it. Changing timing values takes effect
 on the next launch.
 
+### Air humidity monitoring (optional)
+
+AutomateFTIR can read Phidget HUM1001 humidity / air-temperature sensors in
+the purged volumes: live readings in an **Air monitor** tab, an optional
+**Wait for dry** before each collection, per-collection statistics in the
+session files, and a background logger that records one row per minute,
+all the time.  The sensors are shared through the Phidget22 Network Server
+(a Windows service) and the logger runs as a scheduled task; both are set up
+by an administrator.
+
+Without a `phidgets` section in `instrument_config.yaml` none of this is
+active and AutomateFTIR behaves exactly as before.  Setup on a new machine,
+daily checks, turning it off, changing sensors and troubleshooting:
+[`docs/air_monitoring.md`](docs/air_monitoring.md).  Maintenance scripts
+(sensor discovery, labelling, baseline runs) are in `tools/phidgets/`;
+install the Python dependency with `pip install -e ".[phidgets]"`.
+
 ## Quick start
 
 ```python

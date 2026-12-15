@@ -1,0 +1,34 @@
+# Port -> physical-sensor map for Phidget humidity units.
+#
+# OPERATOR-ASSERTED. The software cannot verify this mapping: VINT
+# devices have no readable identity, and writeDeviceLabel is not
+# supported on this hardware/platform (EPHIDGET_UNEXPECTED, code 20).
+#
+# The physical mark on each sensor is the real identity. This file
+# only records where each one is currently plugged in.
+#
+# RE-RUN `phidget_label.py --guided` AFTER ANY RE-CABLING.
+# A stale map silently mislabels every measurement that follows.
+#
+# Written: 2026-09-15T15:57:00
+# Roles added: 2026-10-13 (final placement, operator).
+
+hub_serial: 781882
+ports:
+  0: HUM-01
+  1: HUM-02
+  2: HUM-03
+  3: HUM-04
+  4: HUM-05
+  5: HUM-06
+
+# Role (location) -> unit. Calibration follows the UNIT, not the role.
+# Blind zones (dry-end clip, %RH, +/- ~0.2) from the 8-13 Oct campaign,
+# see docs/air_monitoring.md (calibration campaign).
+roles:
+  chamber: HUM-01              # blind zone ~0.2-0.4 (least certain unit)
+  mirror: HUM-02               # ~0.1, best unit
+  enclosure: HUM-03            # ~0.3
+  sample_compartment: HUM-04   # ~0.3
+  spectrometer: HUM-05         # ~0.2
+  room: HUM-06                 # ~0.6, worst at the dry end

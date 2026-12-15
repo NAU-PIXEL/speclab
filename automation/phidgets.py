@@ -3,7 +3,7 @@ Phidget HUM1001 air humidity / temperature driver for speclab.
 
 One driver for every consumer -- the long-term background logger and
 AutomateFTIR -- so the rules found when the Phidget Network Server was tested
-(2026-10-13, ``debug/PHIDGET_PLAN.md``) are enforced in one place:
+(2026-10-13; ``docs/air_monitoring.md`` section 2) are enforced in one place:
 
 1. Every channel is opened REMOTE, through the local network server, which
    owns the USB hub.  A direct (local) USB open while the server is serving is

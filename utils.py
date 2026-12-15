@@ -443,7 +443,7 @@ AIR_ROLE_LABELS: dict[str, str] = {
 # =============================================================================
 # ========================= psychrometric conversions =========================
 # =============================================================================
-# Ref: debug/phidget_baseline.py (scalar versions, hand-verified 2026-09-15),
+# Ref: tools/phidgets/phidget_baseline.py (scalar versions, hand-verified 2026-09-15),
 # vectorised here.  Magnus/Sonntag coefficients over liquid water, WMO form;
 # valid roughly -45 to +60 C, covering every location in this system.
 _MAGNUS_A = 6.112      # hPa

@@ -2,7 +2,7 @@
 Unit tests for the psychrometric conversions in ``speclab.utils``:
 ``saturation_vapour_pressure_hpa``, ``dewpoint_c`` and ``absolute_humidity_gm3``.
 
-The scalar versions were hand-verified in debug/phidget_baseline.py
+The scalar versions were hand-verified in tools/phidgets/phidget_baseline.py
 (2026-09-15) and vectorised into utils.  The Magnus/Sonntag form is checked
 here against independent reference values for saturation vapour pressure over
 liquid water (Murphy & Koop 2005, Q. J. R. Meteorol. Soc. 131, eq. 10), which

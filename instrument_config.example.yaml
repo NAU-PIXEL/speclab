@@ -83,13 +83,14 @@ data:
   default_dir: C:\Users\<username>\Nextcloud\107 Storage\FTIR Data
 
 # Phidget HUM1001 air humidity/temperature sensors -- OPTIONAL SECTION.
-# Delete it, or set enabled: false, on a machine without the sensors: the GUI
-# then behaves exactly as before.  If present it is validated in full.
+# Delete it on a machine without the sensors: the GUI then behaves exactly as
+# before.  With enabled: false the section is still validated in full and the
+# Air monitor tab shows "Disabled".  Setup and maintenance: docs/air_monitoring.md.
 #
 # All consumers (the long-term logger and AutomateFTIR) read the sensors
 # through the Phidget Network Server service, which owns the USB hub.  The
-# service must listen on loopback only (see debug/PHIDGET_PLAN.md, Network
-# Server test); no network or internet connection is needed.
+# service must listen on loopback only (docs/air_monitoring.md, section 5.3);
+# no network or internet connection is needed.
 phidgets:
   enabled: true
 

@@ -6,8 +6,8 @@ measurement-info, the humidity columns of the per-session live log, and the
 header-upgrading CSV writer both files need.  Kept out of ``AutomateFTIR.pyw``
 so the logic can be tested without Tk, OMNIC or sensors.
 
-Compatibility contract (``debug/PHIDGET_SOFTWARE_DESIGN.md`` section 7a)
-------------------------------------------------------------------------
+Compatibility contract (decided 2026-10-13)
+-------------------------------------------
 The analysis code (emcal, tracal/refcal, EmissionLWIR, plot) is NOT modified
 for humidity.  It reads measurement-info with pandas and selects named
 columns, so new columns are invisible to it provided that:
